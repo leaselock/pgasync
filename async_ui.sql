@@ -35,6 +35,35 @@ $$
   ) q
 $$ LANGUAGE SQL STRICT;
 
+/* Parse the orchestrator's timing log line into {label: microseconds}.
+ * Handles the per-segment format written by async.log_timer()
+ *   'tasks/sec: N timing (us) in1: N in2: N ... rt: N'
+ * as well as the older 'total: N non work: N reap: N ...' format.  Values
+ * that overflowed the column are logged as asterisks and count as 10s.
+ * (No lazy quantifiers: in Postgres they make the whole regex non-greedy.)
+ */
+CREATE OR REPLACE FUNCTION async.parse_timing(_message TEXT) RETURNS JSONB AS
+$$
+  SELECT jsonb_object_agg(
+    m[1],
+    CASE WHEN m[2] LIKE '*%' THEN 10000000 ELSE m[2]::BIGINT END)
+  FROM regexp_matches(
+    substring(_message FROM 'timing \(us\)(.*)$'),
+    '([a-z][a-z0-9]*(?: [a-z][a-z0-9]*)*):\s+([0-9]+|\*+)',
+    'g') m;
+$$ LANGUAGE SQL IMMUTABLE STRICT;
+
+/* sum of the named segments, as an interval (NULL if none are present) */
+CREATE OR REPLACE FUNCTION async.timing_sum(
+  _timing JSONB,
+  _labels TEXT[]) RETURNS INTERVAL AS
+$$
+  SELECT make_interval(secs => sum((_timing->>l)::BIGINT) / 1000000.0)
+  FROM unnest(_labels) l
+  WHERE _timing ? l
+  HAVING count(*) > 0;
+$$ LANGUAGE SQL IMMUTABLE;
+
 CREATE OR REPLACE FUNCTION async.worker_info(
   worker_info OUT JSONB) RETURNS JSONB AS
 $$
@@ -143,14 +172,26 @@ CREATE OR REPLACE VIEW async.v_server_info AS
       l1.message AS last_message,
       l1.happened AS last_message_time,
       running_since,
-      substring(l2.message from 'total: ([0-9:.]+)')::INTERVAL AS loop_time,
-      substring(l2.message from 'reap: ([0-9:.]+)')::INTERVAL AS reap_time,
-      substring(l2.message from 'internal: ([0-9:.]+)')::INTERVAL 
+      /* 'total' when logged, otherwise the sum of all segments */
+      COALESCE(
+        async.timing_sum(l2.timing, array['total']),
+        make_interval(secs => (
+          SELECT sum(v::BIGINT) FROM jsonb_each_text(l2.timing) e(k, v))
+          / 1000000.0)) AS loop_time,
+      async.timing_sum(l2.timing,
+        CASE WHEN l2.timing ? 'reap' THEN array['reap']
+          ELSE array['tmo', 'cnl', 'rp', 'fit', 'fi2', 'fi3', 'fi4', 'fi5'] END)
+        AS reap_time,
+      async.timing_sum(l2.timing,
+        CASE WHEN l2.timing ? 'internal' THEN array['internal']
+          ELSE array['in1', 'in2', 'in3'] END)
         AS internal_time,
-      substring(l2.message from 'run: ([0-9:.]+)')::INTERVAL AS run_time,
-      substring(l2.message from 'routine: ([0-9:.]+)')::INTERVAL AS routine_time,
-      substring(l2.message from 'since commit: ([0-9:.]+)')::INTERVAL 
-        AS since_commit_time,
+      async.timing_sum(l2.timing,
+        CASE WHEN l2.timing ? 'run' THEN array['run']
+          ELSE array['asn', 'alr', 'trk'] END)
+        AS run_time,
+      async.timing_sum(l2.timing, array['routine', 'rt']) AS routine_time,
+      async.timing_sum(l2.timing, array['non work']) AS since_commit_time,
       c.pid AS server_pid,      
       s.pid AS observed_pid,
       enabled,
@@ -174,8 +215,9 @@ CREATE OR REPLACE VIEW async.v_server_info AS
     ) l1 ON true
     LEFT JOIN
     (
-      SELECT * FROM async.server_log 
-      WHERE message LIKE 'timing: %'
+      SELECT *, async.parse_timing(message) AS timing
+      FROM async.server_log 
+      WHERE message LIKE 'tasks/sec:%' OR message LIKE 'timing: %'
       ORDER BY 1 DESC LIMIT 1
     ) l2 ON true    
   )

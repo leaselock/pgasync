@@ -1497,9 +1497,13 @@ BEGIN
 
   timer := async.timer('tmo', timer);
 
+  /* TIMED_OUT (not CANCELED): flow's task completion trigger processes
+   * TIMED_OUT like a failure, so dependents (e.g. continue_on_failure cleanup)
+   * still run.  CANCELED is reserved for deliberate cancellation.
+   */
   PERFORM async.finish_internal(
     _task_ids,
-    'CANCELED'::async.finish_status_t,
+    'TIMED_OUT'::async.finish_status_t,
     'time out tasks',
     'Canceling due to time out',
     NULL::INTERVAL)
@@ -1509,6 +1513,28 @@ BEGIN
 
   SELECT INTO _task_ids array_agg(task_id) 
   FROM async.v_ready_to_reap;
+
+  /* A task whose query just completed may have asked to be finished in a
+   * specific way from inside that query (e.g. async.defer() / flow.defer()
+   * on itself).  That request is an internal 'async.finish' task inserted in
+   * the task's own transaction, so it only became visible when the query
+   * completed, possibly after run_internal() looked earlier in this cycle.
+   * Reaping such a task now would finish it as FINISHED and the request
+   * (e.g. DEFERRED) would then be lost.  Leave it for run_internal(), which
+   * runs first in the next cycle.  This is a separate statement so its
+   * snapshot is taken after dblink_is_busy() saw the query complete, i.e.
+   * after the task's commit.
+   */
+  SELECT INTO _task_ids array_agg(id)
+  FROM unnest(_task_ids) id
+  WHERE NOT EXISTS (
+    SELECT 1 
+    FROM async.task_running req  /* not "r": that is a RECORD variable here */
+    WHERE 
+      req.source = 'async.finish'
+      AND async.task_execution_state(req) = 'READY'
+      AND req.concurrency_pool = (SELECT self_target FROM async.control)
+      AND req.task_data->'task_ids' @> to_jsonb(id));
 
   timer := async.timer('rp', timer);
 
