@@ -1,6 +1,6 @@
 EXTENSION = async_client
 MODULES =
-DATA = async_client--1.0.sql
+DATA = $(wildcard async_client--*.sql)
 
 PG_CONFIG = pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)

@@ -103,6 +103,7 @@ The library comes in two parts:
 
 | File | Install on | Purpose |
 |---|---|---|
+| `async_upgrade.sql` | wherever `async.sql` goes, just before it | schema changes for existing installs ([Upgrading](#upgrading)); does nothing on a fresh install |
 | `async.sql` | every database that uses async (server and clients) | types, client API (`push_tasks`, `finish`, `defer`, …) |
 | `async_server.sql` | the orchestration server only | tables, orchestrator, maintenance |
 | `async_ui.sql` | the orchestration server (optional) | monitoring views and helpers (`v_server_info`, `tail`, …) |
@@ -204,7 +205,7 @@ Server and targets live in the same database. This is the simplest
 production setup.
 
 ```sh
-psql -d mydb -v ON_ERROR_STOP=1 -f async.sql -f async_server.sql -f async_ui.sql
+psql -d mydb -v ON_ERROR_STOP=1 -f async_upgrade.sql -f async.sql -f async_server.sql -f async_ui.sql
 ```
 
 ```sql
@@ -227,10 +228,10 @@ or when work spans several databases.
 
 ```sh
 # orchestration server
-psql -d orchestrator -f async.sql -f async_server.sql -f async_ui.sql
+psql -d orchestrator -f async_upgrade.sql -f async.sql -f async_server.sql -f async_ui.sql
 
 # each database that pushes or finishes tasks (client)
-psql -d appdb -f async.sql
+psql -d appdb -f async_upgrade.sql -f async.sql
 psql -d appdb -c "SELECT async.server('host=orch.internal dbname=orchestrator user=... password=...')"
 ```
 
@@ -277,7 +278,8 @@ Things to know about the extension packaging:
   tables created by an extension unless they're registered with
   `pg_extension_config_dump()`, so the configuration and task history would be
   missing from logical backups.
-* **There are no upgrade scripts yet.** Only version 1.0 exists.
+* **Upgrades use `ALTER EXTENSION async UPDATE`.** See
+  [Upgrading](#upgrading).
 
 ### 6. Managed cloud (RDS, Cloud SQL, Azure, …)
 
@@ -292,9 +294,96 @@ Use mode 2 or 3 with the plain scripts:
 
 ### Upgrading
 
-Re-run the scripts in the same order. Functions and views are replaced in place.
-Tables are only created on a fresh install, so table changes between
-versions have to be applied separately.
+Versions are numbered `major.minor`, and the client and server parts share one
+number. The installed version is in `async.client_control.version` (client
+part) and `async.control.version` (server part).
+
+* **Minor version:** functions and views changed, nothing else. Re-running the
+  scripts in the same order upgrades the install, because every function and
+  view is `CREATE OR REPLACE`.
+* **Major version:** the schema changed. A table or a composite type gained,
+  lost or changed a column; a function was dropped, or changed its arguments
+  or return type; a view lost or changed a column. These changes go in an
+  upgrade file.
+
+| Version | Changes |
+|---|---|
+| 2.0 | `get_tasks()` no longer waits inside the call; the old `get_tasks(TEXT, INT, INTERVAL)` and `get_tasks_internal(TEXT, INT, INTERVAL)` are dropped ([queue mode](#queue-mode-tasks-without-a-query)); `async.control.synchronous_commit` (NULL on upgraded installs, `off` on new ones); `light_maintenance_sleep` defaults to 5 seconds; version stamps and checks |
+| 1.0 | first release |
+
+**How major upgrades are applied.** Upgrade code doesn't go in the main
+scripts. Each major version has its own upgrade file, `upgrade/<major>.0.sql`,
+and `dist/build.sh` joins them into `async_upgrade.sql`, which is committed.
+That file is loaded before the main scripts:
+
+```sh
+psql -d mydb -v ON_ERROR_STOP=1 \
+  -f async_upgrade.sql -f async.sql -f async_server.sql -f async_ui.sql
+```
+
+An install is still a list of SQL files loaded in order, with no other tooling,
+so deploy systems that load scripts in a fixed order keep working; add
+`async_upgrade.sql` ahead of `async.sql` on servers and clients. The order does
+the rest:
+
+* **Fresh install:** the async tables don't exist yet, so every upgrade file
+  skips itself. The main scripts then create the latest schema directly; the
+  table definitions in `async.sql` and `async_server.sql` always show the
+  current shape.
+* **Existing install:** each upgrade file checks the major version recorded
+  in `async.client_control` (client part) and `async.control` (server part),
+  and applies only where the install is older. Upgrade files run before the
+  main scripts, so columns exist and old function signatures are gone before
+  functions and views are replaced.
+* **Re-running is safe.** Upgrade files that already applied skip themselves,
+  so `async_upgrade.sql` can be loaded on every deploy.
+* **The main scripts record the version.** The last statement of `async.sql`
+  and of `async_server.sql` writes the full `major.minor`. These are the only
+  writes the scripts make to `async.control`; everything else there is local
+  configuration.
+* **Server parts skip on client installs**, which have no `async.control`.
+* **Skipping the upgrade file is caught.** Each main script starts by checking
+  the recorded version. If an existing install is older than the script's
+  major version, it stops with an error such as `async 1.0 is installed: load
+  async_upgrade.sql before async.sql to upgrade it to 2.x`, before replacing
+  anything. Load the scripts with `ON_ERROR_STOP`, so the error ends the
+  load.
+
+**Before a major upgrade.** An upgrade may lock `async.task` while it runs.
+Pausing the orchestrator first is recommended; when to do it is up to you. A
+running `CALL async.main()` also keeps the old body of `main()` until it's
+restarted, so restart the orchestrator after any upgrade that changes it.
+
+**Version checks.** `async.main()` compares the client and server versions
+recorded in the database when it starts. It refuses to start when the majors
+differ (the scripts were only partly applied) and logs a warning when only the
+minor differs. Products built on pgasync can check its version too; pgflow
+refuses to start on a pgasync major it doesn't support.
+
+**Rules for writing upgrade files:**
+
+* **Plain DDL and DML only.** Upgrade files run before the main scripts, so on
+  an existing install any library function they called would still be the old
+  version.
+* **Keep the main scripts and the upgrade files in step.** A fresh install and
+  an upgraded one must end up with the same schema. Before releasing a major
+  version, build one database fresh and one by upgrading from the previous
+  release, and compare `pg_dump --schema-only` of the two.
+* **A released upgrade file doesn't change.** Until its version is tagged, it
+  can be edited (two schema changes in one cycle go in the same file). After
+  that, fixes go in the next version's file.
+* **No `/*` inside comments.** PostgreSQL nests block comments, so
+  `upgrade/*.sql` in a comment opens a second one.
+* **Avoid rewriting large tables.** `ADD COLUMN` with a constant default is
+  cheap; a volatile default or a type change rewrites `async.task`.
+* **Downgrades aren't supported.** Restore from a backup instead.
+
+**Extensions.** `dist/build.sh` writes the install script for the current
+version and an update script from each version listed in its `RELEASED`
+variable, so `ALTER EXTENSION async UPDATE` handles minor and major upgrades
+alike. Each update script is the full script, `async_upgrade.sql` first,
+because loading it again is always safe. Extension scripts silence notices, so
+the "upgrading" notices only show for plain script loads.
 
 ## Running the orchestrator
 
@@ -349,6 +438,7 @@ Async is configured with JSON via `async.configure()`:
 | `default_timeout` | 1 hour | tasks running longer are cancelled and fail (`TIMED_OUT`) |
 | `task_keep_duration` | 30 days | how long finished tasks are kept |
 | `light_maintenance_sleep` | 5 seconds | interval for light maintenance (`VACUUM ANALYZE` of `task_running`, worker and pool tables, while there is work). Short enough to replan soon after a burst of new tasks; see [Query plans after a burst](#query-plans-after-a-burst). (The default was 1 minute; existing installs keep their configured value: `UPDATE async.control SET light_maintenance_sleep = '5 seconds'` to change it.) |
+| `synchronous_commit` | `off` | `synchronous_commit` for the orchestrator's own transactions, set by `async.main()` when it starts (restart the orchestrator after changing it): `on`, `off`, `local`, `remote_write`, `remote_apply`, or NULL to inherit the server, database or role setting. Every orchestrator cycle that changes anything commits, and waiting for the WAL flush on each one limits the cycle rate. With `off`, a crash can lose the last fraction of a second of orchestrator bookkeeping; the crash also drops every worker connection, and startup cleanup (`async.main()`, and `flow.async_startup()` for pgflow) reconciles running tasks either way. Work on targets and client calls such as `push_tasks()` and `finish()` keep their own setting. With synchronous replicas, `local` skips the replica wait but still flushes locally. Installs upgraded from 1.0 get NULL, so they keep the setting they had. |
 | `heavy_maintenance_sleep` | 24 hours | interval for heavy maintenance (purging old tasks, …) |
 | `self_target` | `async.self` | name of the internal target the orchestrator uses for its own work |
 | `self_connection_string` | `host=localhost user=<owner> dbname=<db>` | how the orchestrator connects to its own database |
@@ -763,7 +853,9 @@ Measured on 2026-11-30 with the stress flows in the pgflow console
 (`lib/flow/ui/sql/demo_flows.sql`), on an Apple M3 laptop running PostgreSQL
 19 in Docker Desktop (8 CPUs, 8 GB, default `shared_buffers`), one workload at
 a time, 100,000 tasks per run (two runs each). The target had 32 slots
-(`DEMO_WIDE`); `async.control.workers` was 50. A pgflow console tab polled the
+(`DEMO_WIDE`); `async.control.workers` was 50, and the orchestrator ran with
+`synchronous_commit` off (now the [`synchronous_commit`](#control-optional-every-field-optional)
+setting's default). A pgflow console tab polled the
 database (about one request a second) during most runs; since the console's
 queries use the rollup and the index (see the pgflow console README), that
 costs little.

@@ -4,6 +4,32 @@
  * 
  */
 
+/* Refuses to load over an existing install that still needs its upgrade
+ * file: async_upgrade.sql must be loaded before async_server.sql (see
+ * "Upgrading" in README.md).  _major is this file's major version; keep it equal to the
+ * version stamp at the end of the file (dist/build.sh checks).
+ */
+DO
+$version_check$
+DECLARE
+  _major INT := 2;
+  _installed TEXT;
+BEGIN
+  IF to_regclass('async.control') IS NULL
+  THEN
+    RETURN;  /* fresh install */
+  END IF;
+
+  SELECT version INTO _installed FROM async.control;
+
+  IF COALESCE(split_part(_installed, '.', 1)::INT, 1) < _major
+  THEN
+    RAISE EXCEPTION 'async % is installed (server): load async_upgrade.sql before async_server.sql to upgrade it to %.x',
+      COALESCE(_installed, '1.0'), _major;
+  END IF;
+END;
+$version_check$;
+
 DO
 $bootstrap$
 BEGIN
@@ -55,8 +81,16 @@ CREATE TABLE async.control
 
   version TEXT DEFAULT '1.0',
 
-  debug_log BOOL DEFAULT false
+  debug_log BOOL DEFAULT false,
 
+  /* synchronous_commit for the orchestrator's own transactions, applied by
+   * async.main() at startup.  NULL leaves the server/database/role setting
+   * alone.  'off' (the default for new installs) means a crash can lose the
+   * last fraction of a second of orchestrator bookkeeping, which startup
+   * cleanup reconciles; work on targets and client calls are unaffected.
+   */
+  synchronous_commit TEXT DEFAULT 'off'
+    CHECK (synchronous_commit IN ('on', 'off', 'local', 'remote_write', 'remote_apply'))
 );
 
 CREATE UNIQUE INDEX ON async.control((1));
@@ -1017,8 +1051,6 @@ $$ LANGUAGE PLPGSQL;
  * see async.get_tasks() / async.get_tasks_wait() in async.sql.  Never waits:
  * a sleeping statement would hold its snapshot (see there).
  */
-DROP FUNCTION IF EXISTS async.get_tasks_internal(TEXT, INT, INTERVAL);
-
 CREATE OR REPLACE FUNCTION async.get_tasks_internal(
   _target TEXT,
   _limit INT DEFAULT 1,
@@ -1668,7 +1700,7 @@ DECLARE
   cpt RECORD;
 BEGIN 
   SELECT INTO g * FROM async.control;
-  
+
   IF now() > g.last_heavy_maintenance + g.heavy_maintenance_sleep
     OR g.last_heavy_maintenance IS NULL
   THEN
@@ -2238,6 +2270,16 @@ DECLARE
 BEGIN
   SELECT INTO g * FROM async.control;
 
+  /* the client and server parts are versioned together: a different major
+   * version means the scripts were only partly applied
+   */
+  IF split_part(g.version, '.', 1) IS DISTINCT FROM split_part(
+    (SELECT version FROM async.client_control), '.', 1)
+  THEN
+    RAISE EXCEPTION 'async server version % does not match client version %: re-run the async scripts',
+      g.version, (SELECT version FROM async.client_control);
+  END IF;
+
   /* yeet! */
   IF NOT g.enabled AND NOT _force
   THEN
@@ -2261,7 +2303,16 @@ BEGIN
     running_since = clock_timestamp();
 
   /* attempt to acquire process lock */
-  PERFORM async.log('Initializing asynchronous query processor');
+  PERFORM async.log(format(
+    'Initializing asynchronous query processor (async %s)', g.version));
+
+  IF g.version IS DISTINCT FROM (SELECT version FROM async.client_control)
+  THEN
+    PERFORM async.log('WARNING', format(
+      'async server version %s differs from client version %s',
+      g.version, (SELECT version FROM async.client_control)));
+  END IF;
+
   COMMIT;
 
   /* if being run from pg_cron, lower client messages to try and minimize log
@@ -2279,6 +2330,19 @@ BEGIN
 
   /* jit can lead to performance problems in main orchestrator loop */
   SET jit = off;
+
+  /* commit durability for the orchestrator's own transactions (see
+   * async.control.synchronous_commit); NULL leaves the inherited setting
+   */
+  IF g.synchronous_commit IS NOT NULL
+  THEN
+    PERFORM set_config('synchronous_commit', g.synchronous_commit, false);
+  END IF;
+
+  PERFORM async.log(format(
+    'Orchestrator synchronous_commit: %s%s',
+    current_setting('synchronous_commit'),
+    CASE WHEN g.synchronous_commit IS NULL THEN ' (inherited)' ELSE '' END));
 
   /* install internal target to self for running queries passed through task */
   INSERT INTO async.target VALUES(
@@ -2366,5 +2430,7 @@ END;
 $code$;
 
 
-
-
+/* the installed server version: keep this the last statement in the file,
+ * and keep it equal to the one at the end of async.sql
+ */
+UPDATE async.control SET version = '2.0';

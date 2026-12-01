@@ -1,3 +1,29 @@
+/* Refuses to load over an existing install that still needs its upgrade
+ * file: async_upgrade.sql must be loaded before async.sql (see "Upgrading" in
+ * README.md).  _major is this file's major version; keep it equal to the
+ * version stamp at the end of the file (dist/build.sh checks).
+ */
+DO
+$version_check$
+DECLARE
+  _major INT := 2;
+  _installed TEXT;
+BEGIN
+  IF to_regclass('async.client_control') IS NULL
+  THEN
+    RETURN;  /* fresh install */
+  END IF;
+
+  SELECT version INTO _installed FROM async.client_control;
+
+  IF COALESCE(split_part(_installed, '.', 1)::INT, 1) < _major
+  THEN
+    RAISE EXCEPTION 'async % is installed: load async_upgrade.sql before async.sql to upgrade it to %.x',
+      COALESCE(_installed, '1.0'), _major;
+  END IF;
+END;
+$version_check$;
+
 
 DO
 $bootstrap$
@@ -113,7 +139,14 @@ BEGIN
     self_connection_string = COALESCE(t.self_connection_string, c.self_connection_string),
     self_concurrency = COALESCE(t.self_concurrency, c.self_concurrency),
     light_maintenance_sleep = COALESCE(t.light_maintenance_sleep, c.light_maintenance_sleep),
-    default_concurrency_pool_workers = COALESCE(t.default_concurrency_pool_workers, c.default_concurrency_pool_workers)
+    default_concurrency_pool_workers = COALESCE(t.default_concurrency_pool_workers, c.default_concurrency_pool_workers),
+    /* null is meaningful here (inherit the server setting), so only a key
+     * that's present changes it
+     */
+    synchronous_commit = CASE
+      WHEN _configuration->'control' ? 'synchronous_commit' THEN t.synchronous_commit
+      ELSE c.synchronous_commit
+    END
   FROM 
   (
     SELECT * FROM jsonb_populate_record(
@@ -470,9 +503,6 @@ $$ LANGUAGE PLPGSQL SECURITY DEFINER;
  *                                    array of the claimed tasks, or NULL.
  */
 
-/* the earlier, waiting form */
-DROP FUNCTION IF EXISTS async.get_tasks(TEXT, INT, INTERVAL);
-
 CREATE OR REPLACE FUNCTION async.get_tasks(
   _target TEXT,
   _limit INT DEFAULT 1,
@@ -554,3 +584,12 @@ $$ LANGUAGE PLPGSQL;
 
 END;
 $code$;
+
+
+/* the installed client version: keep this the last statement in the file.
+ * dist/build.sh reads the version from this line, and async_server.sql must
+ * stamp the same one.  Schema changes for existing installs are in
+ * upgrade/<major>.0.sql, loaded through async_upgrade.sql before this file
+ * (see "Upgrading" in README.md).
+ */
+UPDATE async.client_control SET version = '2.0';
