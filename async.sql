@@ -118,8 +118,59 @@ BEGIN
     UPDATE async.client_control SET connection_string = _new_connection_string;
   END IF;
 
-  SELECT INTO _new_connection_string connection_string 
+  SELECT INTO _new_connection_string connection_string
   FROM async.client_control;
+
+  /* client databases check the server's version once per session, on the
+   * first call that forwards to it
+   */
+  IF current_setting('async.server_version_checked', true) IS DISTINCT FROM 'on'
+    AND (SELECT client_only FROM async.client_control)
+    AND COALESCE(_new_connection_string, '') != ''
+  THEN
+    PERFORM async.check_server_version(_new_connection_string);
+  END IF;
+END;
+$$ LANGUAGE PLPGSQL;
+
+
+/* Compares this client's async version with the server's (over dblink).
+ * A different major version raises an error: the client and server parts
+ * of one major release are made to work together, other combinations are
+ * not.  A different minor version is a warning.  If the server can't be
+ * asked (for example the role can't read async.control), this warns and
+ * lets the call go ahead, so the check never takes a working client down.
+ * Runs once per session (async.server_version_checked).
+ */
+CREATE OR REPLACE FUNCTION async.check_server_version(
+  _connection_string TEXT) RETURNS VOID AS
+$$
+DECLARE
+  _client TEXT := (SELECT version FROM async.client_control);
+  _server TEXT;
+BEGIN
+  BEGIN
+    SELECT v INTO _server
+    FROM dblink(_connection_string, 'SELECT version FROM async.control') AS r(v TEXT);
+  EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'async: could not check the server''s version: %', SQLERRM;
+    PERFORM set_config('async.server_version_checked', 'on', false);
+    RETURN;
+  END;
+
+  IF split_part(COALESCE(_server, '1.0'), '.', 1)
+    IS DISTINCT FROM split_part(_client, '.', 1)
+  THEN
+    RAISE EXCEPTION 'async client % cannot use async server %: client and server must be on the same major version (upgrade the server first)',
+      _client, COALESCE(_server, '1.0');
+  END IF;
+
+  IF _server IS DISTINCT FROM _client
+  THEN
+    RAISE WARNING 'async client % is using async server %', _client, _server;
+  END IF;
+
+  PERFORM set_config('async.server_version_checked', 'on', false);
 END;
 $$ LANGUAGE PLPGSQL;
 

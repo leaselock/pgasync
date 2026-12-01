@@ -357,8 +357,18 @@ restarted, so restart the orchestrator after any upgrade that changes it.
 **Version checks.** `async.main()` compares the client and server versions
 recorded in the database when it starts. It refuses to start when the majors
 differ (the scripts were only partly applied) and logs a warning when only the
-minor differs. Products built on pgasync can check its version too; pgflow
-refuses to start on a pgasync major it doesn't support.
+minor differs. Client databases check the server too: the first call in a
+session that forwards to the server (through `async.server()`) compares
+versions over dblink, raises an error if the majors differ and warns if only
+the minor does. If the server can't be asked, the client warns and carries
+on. Products built on pgasync can check its version too; pgflow refuses to
+start on a pgasync major it doesn't support.
+
+**Upgrade the server first.** A client on a newer major than its server is
+refused, so in a setup with client databases, deploy the major upgrade to
+the orchestration server before its clients. Between the two deploys,
+clients still on the old version keep working, since the old version has no
+client check.
 
 **Rules for writing upgrade files:**
 
