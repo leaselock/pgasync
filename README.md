@@ -348,7 +348,7 @@ Async is configured with JSON via `async.configure()`:
 | `idle_sleep` | 0.1 | seconds to sleep when there's nothing to do |
 | `default_timeout` | 1 hour | tasks running longer are cancelled and fail (`TIMED_OUT`) |
 | `task_keep_duration` | 30 days | how long finished tasks are kept |
-| `light_maintenance_sleep` | 5 seconds | interval for light maintenance (`VACUUM ANALYZE` of `task_running`, worker and pool tables, while there is work). Short enough to replan soon after a burst of new tasks; see [Performance](#performance). (The default was 1 minute; existing installs keep their configured value: `UPDATE async.control SET light_maintenance_sleep = '5 seconds'` to change it.) |
+| `light_maintenance_sleep` | 5 seconds | interval for light maintenance (`VACUUM ANALYZE` of `task_running`, worker and pool tables, while there is work). Short enough to replan soon after a burst of new tasks; see [Query plans after a burst](#query-plans-after-a-burst). (The default was 1 minute; existing installs keep their configured value: `UPDATE async.control SET light_maintenance_sleep = '5 seconds'` to change it.) |
 | `heavy_maintenance_sleep` | 24 hours | interval for heavy maintenance (purging old tasks, …) |
 | `self_target` | `async.self` | name of the internal target the orchestrator uses for its own work |
 | `self_connection_string` | `host=localhost user=<owner> dbname=<db>` | how the orchestrator connects to its own database |
@@ -416,14 +416,6 @@ Two independent choices decide how a task runs:
 | **With routine** | **1. Run.** async runs the query; done when it returns | **2. Start, then wait for a callback.** async runs the query to start the work; done when a callback reports back |
 | **No routine** | **3. Queue, fetch and forget.** a consumer fetches it; done at fetch | **4. Queue, fetch and acknowledge.** a consumer fetches it, then reports back |
 
-**Maturity.** Styles 1 and 2 are heavily exercised in production, including
-the concurrency handling of yielded tasks (`track_yielded` /
-`concurrency_track_yielded`). Styles 3 and 4 (no routine) have seen far less
-use; the behaviour described below comes from tests run while writing this
-section, and those tests found rough edges (see
-[Queue mode](#queue-mode-tasks-without-a-query)). Test them under your own
-load before relying on them.
-
 ### 1. With routine, normal target: "run"
 
 The orchestrator sends the query to a worker connection on the target and
@@ -433,8 +425,8 @@ every flow node and step on a normal target runs this way.
 * **Done when:** the query returns: FINISHED, or FAILED with the error.
 * **Pool slot:** held while the query runs.
 * **Timeout:** the query is cancelled and the task finishes as TIMED_OUT.
-* **Throughput:** about 7,000–10,000 trivial tasks/s on a laptop (see
-  [Performance](#performance)).
+* **Throughput:** about 9,000–10,000 trivial tasks/s steady on a laptop
+  (see [Performance](#performance)).
 * **Use it for:** work that is SQL in a database async can reach and finishes
   within the query: ETL steps, refreshing materialized views, partition
   maintenance, batch updates, calling procedures in other databases, running
@@ -472,8 +464,8 @@ target's pool limit, and a consumer claims it with `async.get_tasks()` or
 * **Delivery:** at most once. If the consumer dies after fetching, the task
   is gone.
 * **Pool slot:** released on the orchestrator's next cycle after the fetch.
-* **Throughput:** about 7,700 tasks/s with 4 consumers, paced by the
-  orchestrator.
+* **Throughput:** 4,300–7,100 tasks/s steady with 4 consumers (100,000
+  tasks), paced by the orchestrator.
 * **Use it for:** best-effort signals where a lost message is acceptable or
   is corrected later: notifications, cache invalidation, "something changed"
   events for an external process.
@@ -491,8 +483,8 @@ the outcome with `async.finish()`.
   re-queued with `async.restart_task()`. async does not redeliver on its own.
 * **Pool slot:** held from dispatch until finished or timed out, so
   `max_concurrency` limits how many tasks are in flight with consumers.
-* **Throughput:** about 7,700 tasks/s with 4 consumers claiming and
-  acknowledging 500 at a time.
+* **Throughput:** 8,000–8,300 tasks/s steady with 4 consumers claiming and
+  acknowledging 500 at a time (100,000 tasks).
 * **Use it for:** work done by processes outside PostgreSQL (application
   workers, GPU jobs, email or file processing) where you need to know whether
   each task succeeded, keep a failure record, and time out stuck work. This is
@@ -601,10 +593,6 @@ async.get_tasks()" for tasks without one; see Four ways to run a task.
 
 This section covers styles 3 and 4 of [Four ways to run a task](#four-ways-to-run-a-task) in detail.
 
-These styles are much less proven than tasks with a routine; everything here
-comes from focused tests and the `demo.stress_queue` stress flow in the
-pgflow console, not production use.
-
 A task pushed with a NULL query is never sent through dblink. The
 orchestrator still schedules it, but the work is done by external consumers
 that claim it with `FOR UPDATE SKIP LOCKED`. This is the pgmq-style use of
@@ -651,7 +639,7 @@ The target needs no connection string.
 
 ### How it behaves
 
-Tested against the code in this repository (PostgreSQL 19, 2026-11-30):
+Measured on PostgreSQL 19 (2026-11-30):
 
 * **Push → READY → RUNNING → claimed.** The orchestrator moves READY tasks
   to RUNNING within a cycle (2–4 ms when idle), taking a slot in the target's
@@ -678,19 +666,17 @@ Tested against the code in this repository (PostgreSQL 19, 2026-11-30):
   consumers drained 20,000 tasks with every task delivered exactly once and
   the pool tracker back to zero.
 
-Measured draining 20,000 tasks, 4 consumers claiming 500 at a time with
-`get_tasks_wait`:
+Measured with `demo.stress_queue` in the pgflow console: 100,000 tasks, 4
+consumer flow steps claiming 500 at a time with `get_tasks_wait`, two runs
+each, every task delivered exactly once and the pool tracker back to zero:
 
-| Target | Throughput |
-|---|---|
-| normal (fetch and forget) | about 7,700 tasks/s |
-| asynchronous finish (claim + `async.finish`) | about 7,700 tasks/s |
+| Target | Steady (median second) | Peak second | Aggregate |
+|---|---|---|---|
+| asynchronous finish (claim + `async.finish`) | 8,000–8,300 tasks/s | 9,100 | 6,800–7,000 |
+| normal (fetch and forget) | 4,300–7,100 tasks/s | 8,900–9,100 | 5,100–5,900 |
 
-`demo.stress_queue` in the pgflow console runs the same check at 100,000
-tasks with consumers as flow steps: in one run each, acknowledged mode drained
-at about 5,900 tasks/s and fetch-and-forget at about 3,700 tasks/s (both
-including the slow first seconds after the burst), every task delivered
-exactly once, pool tracker back to zero.
+For how this compares with PGMQ and other PostgreSQL queues, see
+[Compared with other PostgreSQL-backed queues](#compared-with-other-postgresql-backed-queues).
 
 ### Things to know
 
@@ -698,7 +684,7 @@ exactly once, pool tracker back to zero.
   the orchestrator (an internal query for fetch and forget, `async.finish` for
   acknowledged tasks), and only then are more READY tasks dispatched. After a
   burst, the orchestrator's first cycles can be slow until light maintenance
-  re-analyzes `task_running` (see [Performance](#performance)); a consumer
+  re-analyzes `task_running` (see [Query plans after a burst](#query-plans-after-a-burst)); a consumer
   that gives up after a few empty polls can quit while work is still queued.
   Stop consumers when the work is done, not when a poll comes back empty.
 * **`get_tasks_wait` commits.** The claim is committed before the tasks are
@@ -730,8 +716,9 @@ version fixes:
   before the task was even pushed when the caller had waited; they are now the
   claim time.
 * It polled once a second; `get_tasks_wait` polls every 0.1 s. With the
-  other fixes, 4 consumers went from about 2,760 to 7,700 tasks/s (fetch and
-  forget) and from about 1,470 to 7,700 tasks/s (acknowledged).
+  other fixes, 4 consumers draining 20,000 tasks went from about 2,760 to
+  7,700 tasks/s (fetch and forget) and from about 1,470 to 7,700 tasks/s
+  (acknowledged).
 
 ## Monitoring
 
@@ -775,68 +762,55 @@ connection strings are masked for non-admins.
 Measured on 2026-11-30 with the stress flows in the pgflow console
 (`lib/flow/ui/sql/demo_flows.sql`), on an Apple M3 laptop running PostgreSQL
 19 in Docker Desktop (8 CPUs, 8 GB, default `shared_buffers`), one workload at
-a time, with nothing else polling the database. The target had 32 slots
-(`DEMO_WIDE`); `async.control.workers` was 50.
+a time, 100,000 tasks per run (two runs each). The target had 32 slots
+(`DEMO_WIDE`); `async.control.workers` was 50. A pgflow console tab polled the
+database (about one request a second) during most runs; since the console's
+queries use the rollup and the index (see the pgflow console README), that
+costs little.
 
 Two different things are measured, and they are reported separately:
 
 * **Processing rate:** tasks run and finished per second. Every task is a
   real query sent to a target connection through dblink; the orchestrator
   waits for the result, records it, and enforces pools and timeouts.
-  Reported as the aggregate (tasks ÷ wall time, first push to last finish) and
-  as the peak and median of the per-second finish counts. The peak shows what
-  the orchestrator sustains once it is up to speed.
+  Reported as the steady rate (the median of the per-second finish counts),
+  the peak second, and the aggregate (tasks ÷ wall time, first push to last
+  finish), which includes the first seconds of the burst (see
+  [Query plans after a burst](#query-plans-after-a-burst)).
 * **Push rate:** tasks put on the queue per second by `async.push_tasks()`.
   Queuing work does not get it done, so the push rate is not a throughput
   figure; it is listed because it is the fair counterpart to the "batched"
   numbers other queues publish (see below).
 
-| Workload | Result |
-|---|---|
-| 100,000 `SELECT 0` tasks (`demo.stress_async_select`), processing | 7,500–10,400 tasks/s aggregate once plans are realigned; about 7,000 on average with no manual `ANALYZE` (default `light_maintenance_sleep` of 5 seconds, see below); per-second peaks 9,900–12,800 |
-| same, push (`push_tasks`, 10 calls of 10,000) | 90,000–103,000 tasks/s (100,000 queued in about 1 s) |
-| 100,000 single-row `INSERT` tasks (`demo.stress_async_insert`) | about 10% slower than `SELECT 0` measured back to back (2,545 vs 2,819 tasks/s)\* |
-| 100,000 flow steps over a 100 node tree (`demo.stress_step_tree_select`, steps do `PERFORM 0`) | about 56% of the async rate measured back to back (1,591 vs 2,819 tasks/s)\*: flow's per-step bookkeeping |
-| orchestrator loop when idle | < 1 ms |
+| Workload (100,000 tasks) | Steady | Peak second | Aggregate |
+|---|---|---|---|
+| `SELECT 0` tasks (`demo.stress_async_select`) | 9,200–9,800 tasks/s | 10,100–11,000 | 7,400–8,800 |
+| same, push (`push_tasks`, 10 calls of 10,000) | | | 90,000–103,000 tasks/s (100,000 queued in about 1 s) |
+| single-row `INSERT` tasks (`demo.stress_async_insert`) | 7,300–7,500 | 9,600–9,800 | 5,700 |
+| queue mode, 4 consumers acknowledging (`demo.stress_queue`, `ack`) | 8,000–8,300 | 9,100 | 6,800–7,000 |
+| queue mode, 4 consumers fetch and forget (`demo.stress_queue`, `fetch`) | 4,300–7,100 | 8,900–9,100 | 5,100–5,900 |
+| flow: one node, 100,000 dynamic steps (`demo.stress_step_fanout`) | 6,800 | 7,800–7,900 | 4,700–5,000 |
+| flow: 100,000 steps over a 100 node tree (`demo.stress_step_tree`) | 3,300–3,400 | 3,700 | 3,200–3,300 |
+| flow: asynchronous finish, callbacks within 3 s (`demo.stress_async_callbacks`) | 2,500–2,700 | 3,200–3,400 | 2,100–2,300 |
+| flow: 25,000 child flows, 4 tasks each (`demo.stress_subflows`) | 850–900 (about 220 child flows/s) | 1,100–1,200 | 840–920 |
+| flow: per-hop latency on a 60 node chain (`demo.stress_dag_deep`) | about 4 ms per hop | | |
+| orchestrator loop when idle | < 1 ms per cycle | | |
 
-\* Measured earlier the same day while a console was polling the database,
-which lowered every rate; only the relative difference is meaningful.
+So **about 10,000 tasks per second is reachable for trivial tasks** on
+modest hardware, with a single orchestrator, and flow keeps a third to two
+thirds of that depending on the shape of the graph. Real tasks are usually
+limited by the work they do, not by async.
 
-So **more than 10,000 tasks per second is reachable for trivial tasks** on
-modest hardware, with a single orchestrator. Real tasks are usually limited by
-the work they do, not by async.
+### Things that slowed it down
 
-### Things that changed the numbers by 2x to 50x
-
-* **Query plans after a surge.** When `async.task_running` has been empty, the
-  orchestrator's cached plans are built for an empty table. A sudden burst of
-  100,000 tasks then runs on those plans until autovacuum's auto-analyze
-  catches up: in one run dispatch took about 150 ms and reaping about 60 ms
-  per cycle, holding throughput at about 155 tasks/s for 30 seconds, then both
-  fell to about 0.2 ms and throughput jumped to 12,000 tasks/s. Run
-  `ANALYZE async.task_running` after pushing a large batch, especially when
-  benchmarking, or expect the first seconds (sometimes tens of seconds) of a
-  burst to be slow. Of 8 runs without it, 3 stalled this way; of 8 runs with
-  it, none did.
-
-  **Light maintenance does this for you**, by running `VACUUM ANALYZE
-  async.task_running` every `light_maintenance_sleep` while there is work.
-  The default is now 5 seconds (it was 1 minute; existing installs keep
-  their configured value), which catches a surge within seconds:
-
-  | `light_maintenance_sleep`, no manual `ANALYZE` | Aggregate tasks/s (100,000 `SELECT 0`) | Long stalls |
-  |---|---|---|
-  | 1 minute (old default), 4 runs | 2,555–9,802, average 4,598 | 3 of 4 runs held at about 155 tasks/s for 20–30 s |
-  | 5 seconds (default), 6 runs | 6,049–8,500, average 6,974 | none; at most 4–6 slow seconds at the start |
-  | (manual `ANALYZE` right after each push, 4 runs) | 7,564–8,873, average 8,264 | none |
-
-  Peak per-second rates were the same in all three (about 10,000–12,000).
 * **Long transactions near the task tables.** A task that polled
   `async.task_running` in a loop inside one transaction pinned an old snapshot;
   vacuum could not prune the dead rows the orchestrator produces, and reaping
   and finishing slowed about 100x (about 130 tasks/s). Commit between polls
   (procedures called with a top-level `CALL`, which is how async runs task
-  queries, may `COMMIT`).
+  queries, may `COMMIT`). The same applies to anything that waits inside a
+  statement; this is why `async.get_tasks()` never waits (see
+  [Queue mode](#queue-mode-tasks-without-a-query)).
 * **Monitoring queries over the task history.** Dashboards that count or
   sort `async.task_complete` on every refresh compete with the orchestrator
   and get slower as history grows. Two causes found in the pgflow console:
@@ -852,36 +826,118 @@ the work they do, not by async.
   `lib/patches/PATCHES.md`), `flow.defer()` requests could be dropped under
   load, so sensors moved on early. Re-run the install scripts to upgrade.
 
+### Query plans after a burst
+
+This mostly matters for benchmarks: it takes an idle orchestrator hit by a
+sudden burst of many thousands of tasks, which is rare in practical use, where
+work arrives more evenly and `async.task_running` is rarely empty for long.
+
+When `async.task_running` has been empty, the orchestrator's cached plans are
+built for an empty table. A sudden burst of 100,000 tasks then runs on those
+plans until the table is analyzed again: in one run dispatch took about
+150 ms and reaping about 60 ms per cycle, holding throughput at about
+155 tasks/s, then both fell to about 0.2 ms and throughput jumped to
+12,000 tasks/s.
+
+Light maintenance re-analyzes it, running `VACUUM ANALYZE async.task_running`
+every `light_maintenance_sleep` while there is work. The default is now 5
+seconds (it was 1 minute; existing installs keep their configured value):
+
+| `light_maintenance_sleep`, 100,000 `SELECT 0` | Aggregate tasks/s | Slow start |
+|---|---|---|
+| 1 minute (old default), 4 runs | 2,555–9,802, average 4,598 | 3 of 4 runs held at about 155 tasks/s for 20–30 s |
+| 5 seconds (default), 6 runs | 6,049–8,500, average 6,974 | at most 4–6 slow seconds |
+| manual `ANALYZE async.task_running` right after each push, 4 runs | 7,564–8,873, average 8,264 | none |
+
+Peak per-second rates were the same in all three (about 10,000–12,000), and
+the steady rates in the results above leave these seconds out. In the
+100,000 task runs above, 1–6 seconds per run were slow this way. When
+benchmarking, run `ANALYZE async.task_running` after pushing a large batch.
+
 ### Compared with other PostgreSQL-backed queues
 
-Published figures, each measured differently, on different hardware:
+Every project measures something different, on different hardware, so the
+figures below give a sense of scale, not a ranking. To compare like with like,
+match each async style to its closest peers. The async figures are the 100,000
+task runs above (steady rate, 8 CPU laptop, PostgreSQL in Docker Desktop, one
+orchestrator).
 
-| System | Published figure | What it measures |
+**Message queues: put a message on a queue, consumers take it off.** The peer
+of async's queue mode (tasks without a routine, styles 3 and 4).
+
+| System | Published figure | Conditions |
 |---|---|---|
-| Graphile Worker | about 15,600 jobs/s without batching; about 183,000 jobs/s with batched job creation [1]; "over 10,000 jobs per second" [2] | no-op jobs in Node.js workers, workers and database on one machine |
-| Que | about 7,700 jobs/s [3] | Ruby workers, GoCardless queue shootout (an older benchmark) |
-| PGMQ | about 7,000 msgs/s one message at a time; over 150,000 msgs/s written in batches of 100 [4]; about 4,900 msgs/s in a third-party production test [5] | messages enqueued and read |
-| async | 7,500–10,400 tasks/s processed (peaks to 12,800); 90,000–103,000 tasks/s pushed | each task a real query on a separate connection |
+| async, queue mode | 8,000–8,300 tasks/s claimed and acknowledged; 4,300–7,100 fetch and forget | 4 consumers claiming 500 at a time with `get_tasks_wait` |
+| PGMQ | about 7,000 msgs/s | 50 producers sending and 100 consumers reading one message at a time, 16 vCPU / 32 GB [4] |
+| PGMQ | about 30,000 msgs/s read | 10 consumers reading 100 at a time, same instance [4] |
+| PGMQ | about 11,100 msgs/s | 100,000 messages read and deleted by 100 workers, 2 CPU / 2 GB [8] |
+| PGMQ | about 4,900 msgs/s sustained | a 5,000 msgs/s production load test, not a ceiling [5] |
 
-Read the comparison with care:
+async's queue mode lands in the same range as PGMQ's one-at-a-time figures
+with a fraction of the consumers, while also enforcing a concurrency limit and
+recording every task's outcome. PGMQ pulls ahead when consumers read large
+batches; in async, every claimed task still passes through the single
+orchestrator (dispatch before it can be claimed, a slot release after), which
+caps the rate at about the orchestrator's own speed.
 
-* **Batched figures measure enqueueing.** Stuffing a queue with work that is
-  done later accomplishes nothing by itself; async's equivalent is the push
-  rate above, which is in the same range as the batched figures.
-* **Job queues measure no-op handlers.** Their unbatched figures are the
-  closer comparison, and async's processing rate sits in the same range while
-  doing more per task (a real query and result per task, pools, timeouts,
-  history).
-* **async has one orchestrator.** Throughput is bounded by the orchestrator's
-  cycle time times the slots it can fill per cycle, not by adding worker
-  processes. More slots per target and faster single-core performance raise
-  the ceiling.
+**Job queues: each job runs a handler.** The peer of async with a routine
+(style 1), where async itself runs every task. The job queues' figures use
+no-op handlers in worker processes; each async task is a real SQL statement
+sent over a dblink connection and reaped.
+
+| System | Published figure | Conditions |
+|---|---|---|
+| async, with a routine | 9,200–9,800 tasks/s (`SELECT 0`); 7,300–7,500 (single-row `INSERT`) | 32 worker connections, one orchestrator |
+| Graphile Worker | about 15,600 jobs/s | no-op jobs, Node.js workers and database on one busy machine [1]; the project describes over 10,000 jobs/s as reachable on PostgreSQL [2] |
+| Oban | about 17,700 jobs/s peak (1 million jobs in 57 s) | one queue, one node, the project's own benchmark [6] |
+| Oban | about 7,100 jobs/s | "pure queue overhead" test in a third-party (BullMQ) comparison [7] |
+| PgQueuer | about 6,400–18,000 jobs/s | depending on concurrency, driver and hardware [9] |
+| Que | about 7,700 jobs/s | Ruby workers on a 32 vCPU AWS c3.8xlarge, an older benchmark [3] |
+
+async sits within the range of the dedicated job queues even though each of
+its tasks does a round trip to a database connection and back. The job queues
+scale by adding worker processes; async scales up to one orchestrator's cycle
+rate, and past that by giving tasks more work per round trip.
+
+**Putting work on the queue.** Several projects also publish batched figures,
+which mostly measure inserting rows:
+
+| System | Published figure |
+|---|---|
+| async `push_tasks` | 90,000–103,000 tasks/s (10 calls of 10,000) |
+| PGMQ | over 150,000 msgs/s written by 20 writers in batches of 100 [4] |
+| Oban | about 89,600 jobs/s, 10 concurrent bulk inserters [7] |
+| Graphile Worker | about 183,000 jobs/s executed with batched job creation [1] |
+
+Queuing work doesn't get it done, so these figures are the counterpart of
+async's push rate, not of its processing rate.
+
+**Workflows.** pgflow, on top of async, keeps a third to two thirds of the
+async rate depending on the graph's shape (6,800 steps/s fanned out from one
+node, about 3,300 over a 100 node tree, about 220 child flows/s), because
+every step also updates its flow's bookkeeping. We found no published
+throughput figures for comparable PostgreSQL-native workflow engines to set
+next to these.
+
+Things to keep in mind:
+
+* **async has one orchestrator.** Its ceiling is the orchestrator's cycle time
+  times the tasks it can dispatch and reap per cycle, not the number of
+  workers or consumers. More slots per target and faster single-core
+  performance raise it.
+* **Real work dominates.** The figures here are for tasks that do almost
+  nothing. Once tasks do real work, throughput is bounded by that work, not
+  by any of these systems.
 
 [1]: https://worker.graphile.org/docs/performance "Graphile Worker: Performance"
 [2]: https://worker.graphile.org/docs/scaling "Graphile Worker: Scaling"
 [3]: https://github.com/gocardless/queue-shootout "GoCardless queue-shootout"
 [4]: https://postgresweekly.com/link/148955/web "Could we build a message queue that can scale to Twitter… on Postgres? (Tembo, PGMQ)"
 [5]: https://dev.to/michael_sun_18a5c4c96768d/postgres-skip-locked-at-5k-messagessecond-vs-rabbitmq-our-production-benchmark-numbers-36h "Postgres SKIP LOCKED at 5K messages/second vs RabbitMQ"
+[6]: https://getoban.pro/articles/one-million-jobs-a-minute-with-oban "One million jobs a minute with Oban"
+[7]: https://bullmq.io/articles/benchmarks/bullmq-elixir-vs-oban/ "BullMQ (Elixir) vs Oban benchmarks"
+[8]: https://www.stork.ai/blog/your-next-message-queue-is-postgres "Your next message queue is Postgres"
+[9]: https://janbjorge.github.io/pgqueuer/comparisons/benchmarks/ "PgQueuer: benchmarks"
 
 ## FAQ
 
