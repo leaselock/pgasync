@@ -33,7 +33,11 @@ $$
       extract('minutes' FROM i) m,
       extract('seconds' FROM i)::numeric s
   ) q
-$$ LANGUAGE SQL STRICT;
+/* IMMUTABLE matters: a volatile function in a view's select list stops the
+ * planner from flattening the view, so e.g. ORDER BY task_id LIMIT n over a
+ * view of async.task sorts the whole table instead of using the index.
+ */
+$$ LANGUAGE SQL IMMUTABLE STRICT;
 
 /* Parse the orchestrator's timing log line into {label: microseconds}.
  * Handles the per-segment format written by async.log_timer()

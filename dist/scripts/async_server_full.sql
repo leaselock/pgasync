@@ -443,23 +443,39 @@ END;
 $$ LANGUAGE PLPGSQL SECURITY DEFINER;
 
 
-/* Gets tasks with no routine.  When there is no query to call, the presumption 
- * is that the client service is managing invocation and possibly threading. 
- * However, concurrency pool limits remain enforced.  
+/* Tasks with no routine (NULL query).  Async never executes these; external
+ * consumers fetch them and do the work.  Concurrency pool limits remain
+ * enforced: only tasks the orchestrator has dispatched (RUNNING, at most the
+ * pool size) can be fetched.
  *
- * Each task returned must be marked complete before the timeout or it will be 
- * assumed failed.
+ * On a normal target a fetched task is finished by the fetch (at most once
+ * delivery).  On an asynchronous finish target it is YIELDED and must be
+ * finished with async.finish() before its timeout, or it finishes as
+ * TIMED_OUT.
  *
- * Getting tasks in this way is only possible for for asynchronous targets.  
- * async.get_tasks can be called from multiple threads but not for the same 
- * target.  If concurrent execution is needed, it is the client's responsibility
- * to dispatch work to multiple threads locally and ensure that
- * the finish function is ultimately called.
+ * Any number of consumers may fetch from the same target concurrently; rows
+ * are claimed with FOR UPDATE SKIP LOCKED.
+ *
+ * Neither call waits inside a statement: a statement that sleeps holds its
+ * snapshot, which keeps vacuum from cleaning the task, worker and pool
+ * tracker tables the orchestrator churns, slowing every orchestrator cycle.
+ *
+ *   async.get_tasks(target, limit)   claim up to limit tasks now; returns
+ *                                    nothing if none are available
+ *   CALL async.get_tasks_wait(target, limit, timeout, tasks)
+ *                                    claim, waiting up to timeout; commits
+ *                                    after every attempt (like async.tail()),
+ *                                    so must be a top-level CALL, not inside
+ *                                    a transaction block.  tasks is a JSONB
+ *                                    array of the claimed tasks, or NULL.
  */
+
+/* the earlier, waiting form */
+DROP FUNCTION IF EXISTS async.get_tasks(TEXT, INT, INTERVAL);
+
 CREATE OR REPLACE FUNCTION async.get_tasks(
   _target TEXT,
   _limit INT DEFAULT 1,
-  _timeout INTERVAL DEFAULT '30 seconds',
   task_id OUT BIGINT,
   priority OUT INT,
   times_up OUT TIMESTAMPTZ,
@@ -471,22 +487,42 @@ BEGIN
     RETURN QUERY SELECT * FROM dblink(
       async.server(), 
       format(
-        'SELECT * FROM async.get_tasks(%s, %s, %s)',
+        'SELECT * FROM async.get_tasks(%s, %s)',
         quote_literal($1),
-        quote_literal($2),
-        quote_literal($3))) AS R(
+        quote_literal($2))) AS R(
           task_id BIGINT,
-          priorty INT,
+          priority INT,
           times_up TIMESTAMPTZ,
           task_data JSONB);
 
     RETURN;
   END IF;
 
-  RETURN QUERY SELECT * FROM async.get_tasks_internal(
-    _target, 
-    _limit, 
-    _timeout);
+  RETURN QUERY SELECT * FROM async.get_tasks_internal(_target, _limit);
+END;
+$$ LANGUAGE PLPGSQL;
+
+CREATE OR REPLACE PROCEDURE async.get_tasks_wait(
+  _target TEXT,
+  _limit INT DEFAULT 1,
+  _timeout INTERVAL DEFAULT '30 seconds',
+  tasks INOUT JSONB DEFAULT NULL) AS
+$$
+DECLARE
+  _started TIMESTAMPTZ := clock_timestamp();
+BEGIN
+  LOOP
+    SELECT jsonb_agg(to_jsonb(g) ORDER BY g.priority, g.task_id) INTO tasks
+    FROM async.get_tasks(_target, _limit) g;
+
+    /* make the claim permanent and drop the snapshot before sleeping */
+    COMMIT;
+
+    EXIT WHEN tasks IS NOT NULL
+      OR clock_timestamp() - _started >= _timeout;
+
+    PERFORM pg_sleep(0.1);
+  END LOOP;
 END;
 $$ LANGUAGE PLPGSQL;
 
@@ -562,7 +598,7 @@ CREATE TABLE async.control
   pid INT, /* pid of main background process */
   busy_sleep FLOAT8 DEFAULT 0.0001,
 
-  light_maintenance_sleep INTERVAL DEFAULT '1 minute'::INTERVAL,
+  light_maintenance_sleep INTERVAL DEFAULT '5 seconds'::INTERVAL,
   last_light_maintenance TIMESTAMPTZ,
 
   default_concurrency_pool_workers INT DEFAULT 4,
@@ -1533,78 +1569,104 @@ END;
 $$ LANGUAGE PLPGSQL;
 
 
+/* claim up to _limit dispatched (RUNNING) tasks without a routine, once;
+ * see async.get_tasks() / async.get_tasks_wait() in async.sql.  Never waits:
+ * a sleeping statement would hold its snapshot (see there).
+ */
+DROP FUNCTION IF EXISTS async.get_tasks_internal(TEXT, INT, INTERVAL);
+
 CREATE OR REPLACE FUNCTION async.get_tasks_internal(
   _target TEXT,
   _limit INT DEFAULT 1,
-  _timeout INTERVAL DEFAULT '30 seconds',
   task_id OUT BIGINT,
   priority OUT INT,
   times_up OUT TIMESTAMPTZ,
   task_data OUT JSONB) RETURNS SETOF RECORD AS
 $$
 DECLARE
-  _started TIMESTAMPTZ;
   _task_ids BIGINT[];
   _processed_task_ids BIGINT[];
+  _now TIMESTAMPTZ;
+  _retries INT := 0;
 BEGIN 
-
-  _started := clock_timestamp();
-
+  /* Claim tasks.  On a normal target another consumer's fetch sets
+   * processed, which moves the row from task_running to task_complete; a
+   * concurrent SKIP LOCKED scan that reaches the old row version then fails
+   * with "tuple to be locked was already moved to another partition"
+   * (serialization_failure) instead of skipping it.  Nothing has been
+   * changed at that point, so simply claim again: the next statement's
+   * snapshot no longer sees the moved row.
+   */
   LOOP
-    WITH data AS MATERIALIZED
-    (
-      SELECT r.task_id, r.asynchronous_finish
-      FROM async.task_running r
-      WHERE
-        r.query IS NULL
-        AND r.concurrency_pool = _target
-        AND async.task_execution_state(r) = 'RUNNING'
-      ORDER BY r.priority, r.entered 
-      FOR UPDATE SKIP LOCKED
-      LIMIT _limit
-    )
-    SELECT INTO 
-      _task_ids,
-      _processed_task_ids
-      array_agg(d.task_id),
-      array_agg(d.task_id) FILTER (WHERE d.asynchronous_finish IS NOT TRUE)
-    FROM data d;
-
-    IF array_upper(_task_ids, 1) >= 1 
-    THEN
-      RETURN QUERY WITH data AS
+    BEGIN
+      WITH data AS MATERIALIZED
       (
-        UPDATE async.task t SET
-          processed = CASE WHEN asynchronous_finish IS NOT TRUE then now() END,
-          yielded = CASE WHEN asynchronous_finish IS TRUE then now() END
-        WHERE t.task_id = ANY(_task_ids)
-        RETURNING *
+        SELECT r.task_id, r.asynchronous_finish
+        FROM async.task_running r
+        WHERE
+          r.query IS NULL
+          AND r.concurrency_pool = _target
+          AND async.task_execution_state(r) = 'RUNNING'
+        ORDER BY r.priority, r.entered 
+        FOR UPDATE SKIP LOCKED
+        LIMIT _limit
       )
-      SELECT
-        d.task_id,
-        d.priority,
-        d.times_up,
-        d.task_data
+      SELECT INTO 
+        _task_ids,
+        _processed_task_ids
+        array_agg(d.task_id),
+        array_agg(d.task_id) FILTER (WHERE d.asynchronous_finish IS NOT TRUE)
       FROM data d;
 
-      /* it's tempting to update concurrency tracker here, but it's safer to 
-       * pass that to the main thread as an internal query
-       *
-       * XXX: yield_upon_finish / track yielded not supported
-       * XXX: target / concurrency pool assumed to be the same.
-       */
+      EXIT;
+    EXCEPTION WHEN serialization_failure THEN
+      _retries := _retries + 1;
+
+      IF _retries >= 100
+      THEN
+        RAISE;
+      END IF;
+    END;
+  END LOOP;
+
+  IF array_upper(_task_ids, 1) >= 1 
+  THEN
+    /* the time of the fetch, not the caller's transaction start (now()) */
+    _now := clock_timestamp();
+
+    RETURN QUERY WITH data AS
+    (
+      UPDATE async.task t SET
+        processed = CASE WHEN asynchronous_finish IS NOT TRUE then _now END,
+        yielded = CASE WHEN asynchronous_finish IS TRUE then _now END
+      WHERE t.task_id = ANY(_task_ids)
+      RETURNING *
+    )
+    SELECT
+      d.task_id,
+      d.priority,
+      d.times_up,
+      d.task_data
+    FROM data d;
+
+    /* it's tempting to update concurrency tracker here, but it's safer to 
+     * pass that to the main thread as an internal query.  Only tasks
+     * finished by the fetch release their slot here; yielded tasks
+     * (asynchronous finish targets) keep it until async.finish(), which
+     * releases it through finish_internal().
+     *
+     * XXX: yield_upon_finish / track yielded not supported
+     * XXX: target / concurrency pool assumed to be the same.
+     */
+    IF array_upper(_processed_task_ids, 1) >= 1
+    THEN
       PERFORM async.push_internal_query(format(
         'UPDATE async.concurrency_pool_tracker SET '
         'workers = workers - %s WHERE concurrency_pool = %s',
         array_upper(_processed_task_ids, 1),
         quote_literal(_target)));
     END IF;
-
-    EXIT WHEN array_upper(_task_ids, 1) > 0 
-      OR clock_timestamp() - _started > _timeout;
-
-    PERFORM pg_sleep(1.0);
-  END LOOP;
+  END IF;
 END;
 $$ LANGUAGE PLPGSQL;
 
@@ -2017,9 +2079,13 @@ BEGIN
 
   timer := async.timer('tmo', timer);
 
+  /* TIMED_OUT (not CANCELED): flow's task completion trigger processes
+   * TIMED_OUT like a failure, so dependents (e.g. continue_on_failure cleanup)
+   * still run.  CANCELED is reserved for deliberate cancellation.
+   */
   PERFORM async.finish_internal(
     _task_ids,
-    'CANCELED'::async.finish_status_t,
+    'TIMED_OUT'::async.finish_status_t,
     'time out tasks',
     'Canceling due to time out',
     NULL::INTERVAL)
@@ -2029,6 +2095,28 @@ BEGIN
 
   SELECT INTO _task_ids array_agg(task_id) 
   FROM async.v_ready_to_reap;
+
+  /* A task whose query just completed may have asked to be finished in a
+   * specific way from inside that query (e.g. async.defer() / flow.defer()
+   * on itself).  That request is an internal 'async.finish' task inserted in
+   * the task's own transaction, so it only became visible when the query
+   * completed, possibly after run_internal() looked earlier in this cycle.
+   * Reaping such a task now would finish it as FINISHED and the request
+   * (e.g. DEFERRED) would then be lost.  Leave it for run_internal(), which
+   * runs first in the next cycle.  This is a separate statement so its
+   * snapshot is taken after dblink_is_busy() saw the query complete, i.e.
+   * after the task's commit.
+   */
+  SELECT INTO _task_ids array_agg(id)
+  FROM unnest(_task_ids) id
+  WHERE NOT EXISTS (
+    SELECT 1 
+    FROM async.task_running req  /* not "r": that is a RECORD variable here */
+    WHERE 
+      req.source = 'async.finish'
+      AND async.task_execution_state(req) = 'READY'
+      AND req.concurrency_pool = (SELECT self_target FROM async.control)
+      AND req.task_data->'task_ids' @> to_jsonb(id));
 
   timer := async.timer('rp', timer);
 
@@ -2871,7 +2959,40 @@ $$
       extract('minutes' FROM i) m,
       extract('seconds' FROM i)::numeric s
   ) q
-$$ LANGUAGE SQL STRICT;
+/* IMMUTABLE matters: a volatile function in a view's select list stops the
+ * planner from flattening the view, so e.g. ORDER BY task_id LIMIT n over a
+ * view of async.task sorts the whole table instead of using the index.
+ */
+$$ LANGUAGE SQL IMMUTABLE STRICT;
+
+/* Parse the orchestrator's timing log line into {label: microseconds}.
+ * Handles the per-segment format written by async.log_timer()
+ *   'tasks/sec: N timing (us) in1: N in2: N ... rt: N'
+ * as well as the older 'total: N non work: N reap: N ...' format.  Values
+ * that overflowed the column are logged as asterisks and count as 10s.
+ * (No lazy quantifiers: in Postgres they make the whole regex non-greedy.)
+ */
+CREATE OR REPLACE FUNCTION async.parse_timing(_message TEXT) RETURNS JSONB AS
+$$
+  SELECT jsonb_object_agg(
+    m[1],
+    CASE WHEN m[2] LIKE '*%' THEN 10000000 ELSE m[2]::BIGINT END)
+  FROM regexp_matches(
+    substring(_message FROM 'timing \(us\)(.*)$'),
+    '([a-z][a-z0-9]*(?: [a-z][a-z0-9]*)*):\s+([0-9]+|\*+)',
+    'g') m;
+$$ LANGUAGE SQL IMMUTABLE STRICT;
+
+/* sum of the named segments, as an interval (NULL if none are present) */
+CREATE OR REPLACE FUNCTION async.timing_sum(
+  _timing JSONB,
+  _labels TEXT[]) RETURNS INTERVAL AS
+$$
+  SELECT make_interval(secs => sum((_timing->>l)::BIGINT) / 1000000.0)
+  FROM unnest(_labels) l
+  WHERE _timing ? l
+  HAVING count(*) > 0;
+$$ LANGUAGE SQL IMMUTABLE;
 
 CREATE OR REPLACE FUNCTION async.worker_info(
   worker_info OUT JSONB) RETURNS JSONB AS
@@ -2981,14 +3102,26 @@ CREATE OR REPLACE VIEW async.v_server_info AS
       l1.message AS last_message,
       l1.happened AS last_message_time,
       running_since,
-      substring(l2.message from 'total: ([0-9:.]+)')::INTERVAL AS loop_time,
-      substring(l2.message from 'reap: ([0-9:.]+)')::INTERVAL AS reap_time,
-      substring(l2.message from 'internal: ([0-9:.]+)')::INTERVAL 
+      /* 'total' when logged, otherwise the sum of all segments */
+      COALESCE(
+        async.timing_sum(l2.timing, array['total']),
+        make_interval(secs => (
+          SELECT sum(v::BIGINT) FROM jsonb_each_text(l2.timing) e(k, v))
+          / 1000000.0)) AS loop_time,
+      async.timing_sum(l2.timing,
+        CASE WHEN l2.timing ? 'reap' THEN array['reap']
+          ELSE array['tmo', 'cnl', 'rp', 'fit', 'fi2', 'fi3', 'fi4', 'fi5'] END)
+        AS reap_time,
+      async.timing_sum(l2.timing,
+        CASE WHEN l2.timing ? 'internal' THEN array['internal']
+          ELSE array['in1', 'in2', 'in3'] END)
         AS internal_time,
-      substring(l2.message from 'run: ([0-9:.]+)')::INTERVAL AS run_time,
-      substring(l2.message from 'routine: ([0-9:.]+)')::INTERVAL AS routine_time,
-      substring(l2.message from 'since commit: ([0-9:.]+)')::INTERVAL 
-        AS since_commit_time,
+      async.timing_sum(l2.timing,
+        CASE WHEN l2.timing ? 'run' THEN array['run']
+          ELSE array['asn', 'alr', 'trk'] END)
+        AS run_time,
+      async.timing_sum(l2.timing, array['routine', 'rt']) AS routine_time,
+      async.timing_sum(l2.timing, array['non work']) AS since_commit_time,
       c.pid AS server_pid,      
       s.pid AS observed_pid,
       enabled,
@@ -3012,8 +3145,9 @@ CREATE OR REPLACE VIEW async.v_server_info AS
     ) l1 ON true
     LEFT JOIN
     (
-      SELECT * FROM async.server_log 
-      WHERE message LIKE 'timing: %'
+      SELECT *, async.parse_timing(message) AS timing
+      FROM async.server_log 
+      WHERE message LIKE 'tasks/sec:%' OR message LIKE 'timing: %'
       ORDER BY 1 DESC LIMIT 1
     ) l2 ON true    
   )

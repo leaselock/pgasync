@@ -42,7 +42,7 @@ CREATE TABLE async.control
   pid INT, /* pid of main background process */
   busy_sleep FLOAT8 DEFAULT 0.0001,
 
-  light_maintenance_sleep INTERVAL DEFAULT '1 minute'::INTERVAL,
+  light_maintenance_sleep INTERVAL DEFAULT '5 seconds'::INTERVAL,
   last_light_maintenance TIMESTAMPTZ,
 
   default_concurrency_pool_workers INT DEFAULT 4,
@@ -1013,78 +1013,104 @@ END;
 $$ LANGUAGE PLPGSQL;
 
 
+/* claim up to _limit dispatched (RUNNING) tasks without a routine, once;
+ * see async.get_tasks() / async.get_tasks_wait() in async.sql.  Never waits:
+ * a sleeping statement would hold its snapshot (see there).
+ */
+DROP FUNCTION IF EXISTS async.get_tasks_internal(TEXT, INT, INTERVAL);
+
 CREATE OR REPLACE FUNCTION async.get_tasks_internal(
   _target TEXT,
   _limit INT DEFAULT 1,
-  _timeout INTERVAL DEFAULT '30 seconds',
   task_id OUT BIGINT,
   priority OUT INT,
   times_up OUT TIMESTAMPTZ,
   task_data OUT JSONB) RETURNS SETOF RECORD AS
 $$
 DECLARE
-  _started TIMESTAMPTZ;
   _task_ids BIGINT[];
   _processed_task_ids BIGINT[];
+  _now TIMESTAMPTZ;
+  _retries INT := 0;
 BEGIN 
-
-  _started := clock_timestamp();
-
+  /* Claim tasks.  On a normal target another consumer's fetch sets
+   * processed, which moves the row from task_running to task_complete; a
+   * concurrent SKIP LOCKED scan that reaches the old row version then fails
+   * with "tuple to be locked was already moved to another partition"
+   * (serialization_failure) instead of skipping it.  Nothing has been
+   * changed at that point, so simply claim again: the next statement's
+   * snapshot no longer sees the moved row.
+   */
   LOOP
-    WITH data AS MATERIALIZED
-    (
-      SELECT r.task_id, r.asynchronous_finish
-      FROM async.task_running r
-      WHERE
-        r.query IS NULL
-        AND r.concurrency_pool = _target
-        AND async.task_execution_state(r) = 'RUNNING'
-      ORDER BY r.priority, r.entered 
-      FOR UPDATE SKIP LOCKED
-      LIMIT _limit
-    )
-    SELECT INTO 
-      _task_ids,
-      _processed_task_ids
-      array_agg(d.task_id),
-      array_agg(d.task_id) FILTER (WHERE d.asynchronous_finish IS NOT TRUE)
-    FROM data d;
-
-    IF array_upper(_task_ids, 1) >= 1 
-    THEN
-      RETURN QUERY WITH data AS
+    BEGIN
+      WITH data AS MATERIALIZED
       (
-        UPDATE async.task t SET
-          processed = CASE WHEN asynchronous_finish IS NOT TRUE then now() END,
-          yielded = CASE WHEN asynchronous_finish IS TRUE then now() END
-        WHERE t.task_id = ANY(_task_ids)
-        RETURNING *
+        SELECT r.task_id, r.asynchronous_finish
+        FROM async.task_running r
+        WHERE
+          r.query IS NULL
+          AND r.concurrency_pool = _target
+          AND async.task_execution_state(r) = 'RUNNING'
+        ORDER BY r.priority, r.entered 
+        FOR UPDATE SKIP LOCKED
+        LIMIT _limit
       )
-      SELECT
-        d.task_id,
-        d.priority,
-        d.times_up,
-        d.task_data
+      SELECT INTO 
+        _task_ids,
+        _processed_task_ids
+        array_agg(d.task_id),
+        array_agg(d.task_id) FILTER (WHERE d.asynchronous_finish IS NOT TRUE)
       FROM data d;
 
-      /* it's tempting to update concurrency tracker here, but it's safer to 
-       * pass that to the main thread as an internal query
-       *
-       * XXX: yield_upon_finish / track yielded not supported
-       * XXX: target / concurrency pool assumed to be the same.
-       */
+      EXIT;
+    EXCEPTION WHEN serialization_failure THEN
+      _retries := _retries + 1;
+
+      IF _retries >= 100
+      THEN
+        RAISE;
+      END IF;
+    END;
+  END LOOP;
+
+  IF array_upper(_task_ids, 1) >= 1 
+  THEN
+    /* the time of the fetch, not the caller's transaction start (now()) */
+    _now := clock_timestamp();
+
+    RETURN QUERY WITH data AS
+    (
+      UPDATE async.task t SET
+        processed = CASE WHEN asynchronous_finish IS NOT TRUE then _now END,
+        yielded = CASE WHEN asynchronous_finish IS TRUE then _now END
+      WHERE t.task_id = ANY(_task_ids)
+      RETURNING *
+    )
+    SELECT
+      d.task_id,
+      d.priority,
+      d.times_up,
+      d.task_data
+    FROM data d;
+
+    /* it's tempting to update concurrency tracker here, but it's safer to 
+     * pass that to the main thread as an internal query.  Only tasks
+     * finished by the fetch release their slot here; yielded tasks
+     * (asynchronous finish targets) keep it until async.finish(), which
+     * releases it through finish_internal().
+     *
+     * XXX: yield_upon_finish / track yielded not supported
+     * XXX: target / concurrency pool assumed to be the same.
+     */
+    IF array_upper(_processed_task_ids, 1) >= 1
+    THEN
       PERFORM async.push_internal_query(format(
         'UPDATE async.concurrency_pool_tracker SET '
         'workers = workers - %s WHERE concurrency_pool = %s',
         array_upper(_processed_task_ids, 1),
         quote_literal(_target)));
     END IF;
-
-    EXIT WHEN array_upper(_task_ids, 1) > 0 
-      OR clock_timestamp() - _started > _timeout;
-
-    PERFORM pg_sleep(1.0);
-  END LOOP;
+  END IF;
 END;
 $$ LANGUAGE PLPGSQL;
 

@@ -29,8 +29,10 @@ processing on top of pgasync, and its web console manages both libraries.
 * [Installation](#installation)
 * [Running the orchestrator](#running-the-orchestrator)
 * [Configuration](#configuration)
+* [Four ways to run a task](#four-ways-to-run-a-task)
 * [Running tasks](#running-tasks)
 * [Task lifecycle](#task-lifecycle)
+* [Queue mode: tasks without a query](#queue-mode-tasks-without-a-query)
 * [Monitoring](#monitoring)
 * [Web console](#web-console)
 * [Performance](#performance)
@@ -109,6 +111,75 @@ The scripts are idempotent: tables are created once, and functions and views are
 replaced on every run. Install the files in this order, as the role that will
 own the `async` schema and run the orchestrator.
 
+### Where to install it
+
+The orchestration server (the database with `async_server.sql`) can live in
+three places. The choice is about isolation versus simplicity; the scripts are
+the same in every case.
+
+| | 1. In an existing application database | 2. Standalone database on an existing server | 3. Fully standalone server |
+|---|---|---|---|
+| **What** | `async_server.sql` in the database your application uses | a new database (e.g. `orchestrator`) on a server that already hosts your databases | a dedicated PostgreSQL server that only runs the orchestrator |
+| **Install mode** | [2](#2-into-an-existing-database-scripts) | [3](#3-dedicated-orchestration-server-with-client-and-target-databases) | [3](#3-dedicated-orchestration-server-with-client-and-target-databases) |
+| **Pushing tasks from the application** | in the application's own transaction: `push_tasks` commits or rolls back with it | through dblink (client mode): commits on its own, immediately, whatever the caller does | through dblink, as in 2, plus a network hop |
+| **Resources** | shares everything with the application | separate database, but shares the server's CPU, memory, I/O, WAL, connections and autovacuum workers | its own |
+| **Effort** | least: one database, no client setup | low: one more database, `async.sql` and `async.server()` in each client database | most: another server to run, back up, monitor and secure |
+
+**1. In an existing application database**
+
+* **Pros:** the simplest setup. Tasks are pushed atomically with the data
+  they act on, so a task can't exist for a change that rolled back, nor a
+  change be committed without its task. The `SELF` target reaches the
+  application's tables directly. There is one database to back up, and no
+  cross-database credentials beyond the orchestrator's own connection string.
+* **Cons:** the orchestrator's write load (the task table, worker and pool
+  tracking, the server log, their vacuuming) competes with the application.
+  Task history lands in the application's backups and dumps. Each worker slot
+  is a connection counting against the application server's
+  `max_connections`. Maintenance and restarts of the two are tied together.
+* **Good for:** a single application, moderate task volumes, and work that
+  must be transactional with application data.
+
+**2. Standalone database on an existing server**
+
+* **Pros:** the task tables, history and configuration are kept out of the
+  application databases: separate backups, and the orchestrator database can
+  be dropped, restored or rebuilt on its own. One orchestrator can serve
+  every database on the server (and beyond). dblink connections stay local,
+  so round trips are cheap. Application databases only need the small client
+  library (`async.sql`).
+* **Cons:** CPU, memory, I/O, WAL, connections and autovacuum workers are
+  still shared with the server's other databases, so a heavy task load is
+  felt by them. Pushes from application databases go through dblink: they
+  commit independently of the caller's transaction (a task can survive its
+  caller's rollback, and a push fails if the orchestrator database is
+  unreachable).
+* **Good for:** orchestrating several databases on one server, keeping task
+  history out of application backups, without new infrastructure.
+
+**3. Fully standalone server**
+
+* **Pros:** full isolation: the orchestrator can't starve applications and
+  vice versa. The server can be tuned for the orchestrator's churn (aggressive
+  autovacuum on the task tables, a short `light_maintenance_sleep`, enough
+  `max_connections` and `/dev/shm` for many workers) without affecting
+  anything else, and scaled, upgraded and made highly available on its own
+  schedule. It can orchestrate work across many servers, and it is a separate
+  security boundary.
+* **Cons:** another server to run, back up, monitor and secure. Every task is
+  a network round trip to its target, which lowers per-task throughput
+  compared with local dblink (the figures in [Performance](#performance) are
+  for the local case). Pushes go through dblink as in 2, and network problems
+  between the servers show up as failed pushes, unreachable targets and
+  timed-out tasks. Connection strings need passwords (or certificates).
+* **Good for:** high task volumes, work spread over many servers, or
+  environments where isolation and independent operation matter more than
+  simplicity.
+
+Whichever you choose, the databases tasks *run in* (targets) need nothing
+installed unless the tasks call back into async (asynchronous finish, defer,
+pushing more tasks), in which case they need `async.sql` in client mode.
+
 Pick the installation mode that fits your environment.
 
 ### 1. Docker: self-contained, with the web console
@@ -164,7 +235,8 @@ psql -d appdb -c "SELECT async.server('host=orch.internal dbname=orchestrator us
 ```
 
 * **Clients:** in a client database, `async.push_tasks()`, `async.finish()`,
-  `async.defer()` and `async.get_tasks()` forward to the server over dblink.
+  `async.defer()`, `async.get_tasks()` and `async.get_tasks_wait()` forward
+  to the server over dblink.
 * **Targets:** databases that only *run* tasks need nothing installed, unless
   the tasks themselves call back into async (for example asynchronous finish
   or defer).
@@ -276,7 +348,7 @@ Async is configured with JSON via `async.configure()`:
 | `idle_sleep` | 0.1 | seconds to sleep when there's nothing to do |
 | `default_timeout` | 1 hour | tasks running longer are cancelled and fail (`TIMED_OUT`) |
 | `task_keep_duration` | 30 days | how long finished tasks are kept |
-| `light_maintenance_sleep` | 1 minute | interval for light maintenance |
+| `light_maintenance_sleep` | 5 seconds | interval for light maintenance (`VACUUM ANALYZE` of `task_running`, worker and pool tables, while there is work). Short enough to replan soon after a burst of new tasks; see [Performance](#performance). (The default was 1 minute; existing installs keep their configured value: `UPDATE async.control SET light_maintenance_sleep = '5 seconds'` to change it.) |
 | `heavy_maintenance_sleep` | 24 hours | interval for heavy maintenance (purging old tasks, …) |
 | `self_target` | `async.self` | name of the internal target the orchestrator uses for its own work |
 | `self_connection_string` | `host=localhost user=<owner> dbname=<db>` | how the orchestrator connects to its own database |
@@ -293,9 +365,9 @@ registered with `async.push_routine()`; pgflow uses them).
 | Field | Default | Meaning |
 |---|---|---|
 | `target` | required | name |
-| `connection_string` | required | libpq connection string used by dblink |
+| `connection_string` | required for tasks with a query | libpq connection string used by dblink; not needed for a target used only for no-routine tasks |
 | `max_concurrency` | 8 | the target's own concurrency pool size |
-| `asynchronous_finish` | false | a task isn't complete when its query returns; something must call `async.finish()` |
+| `asynchronous_finish` | false | a task isn't complete when its query returns (or when it is fetched); something must call `async.finish()`. See [Four ways to run a task](#four-ways-to-run-a-task) |
 | `default_timeout` | none | overrides the control default for this target |
 | `concurrency_track_yielded` | false | whether yielded (waiting) tasks keep holding a pool slot |
 
@@ -326,6 +398,122 @@ SELECT async.configure('{
 }');
 ```
 
+## Four ways to run a task
+
+Two independent choices decide how a task runs:
+
+* **With or without a routine.** A task with a query (a "routine", usually
+  `CALL some_procedure(...)`) is executed by the orchestrator on the target
+  through dblink. A task with a NULL query is never executed by async: an
+  external consumer fetches it with `async.get_tasks()`.
+* **Normal or asynchronous-finish target.** On a normal target a task is done
+  when its query returns (or when it is fetched). On a target with
+  `asynchronous_finish = true` it waits, YIELDED, until something calls
+  `async.finish()` (or `flow.finish()`), or until it times out.
+
+|  | Normal target | Asynchronous-finish target |
+|---|---|---|
+| **With routine** | **1. Run.** async runs the query; done when it returns | **2. Start, then wait for a callback.** async runs the query to start the work; done when a callback reports back |
+| **No routine** | **3. Queue, fetch and forget.** a consumer fetches it; done at fetch | **4. Queue, fetch and acknowledge.** a consumer fetches it, then reports back |
+
+**Maturity.** Styles 1 and 2 are heavily exercised in production, including
+the concurrency handling of yielded tasks (`track_yielded` /
+`concurrency_track_yielded`). Styles 3 and 4 (no routine) have seen far less
+use; the behaviour described below comes from tests run while writing this
+section, and those tests found rough edges (see
+[Queue mode](#queue-mode-tasks-without-a-query)). Test them under your own
+load before relying on them.
+
+### 1. With routine, normal target: "run"
+
+The orchestrator sends the query to a worker connection on the target and
+reaps it when it returns. It is the default and by far the most common style;
+every flow node and step on a normal target runs this way.
+
+* **Done when:** the query returns: FINISHED, or FAILED with the error.
+* **Pool slot:** held while the query runs.
+* **Timeout:** the query is cancelled and the task finishes as TIMED_OUT.
+* **Throughput:** about 7,000–10,000 trivial tasks/s on a laptop (see
+  [Performance](#performance)).
+* **Use it for:** work that is SQL in a database async can reach and finishes
+  within the query: ETL steps, refreshing materialized views, partition
+  maintenance, batch updates, calling procedures in other databases, running
+  many of them concurrently under pool limits.
+* **Example:** `async.task('CALL refresh_reports()', 'WH')`
+
+### 2. With routine, asynchronous-finish target: "start, then wait for a callback"
+
+The query runs as in style 1, but its job is to start work that continues
+elsewhere (a Lambda function, an HTTP call, a batch system, a child flow).
+When it returns, the task becomes YIELDED and waits for the external system
+to call `async.finish(task_ids, 'FINISHED' | 'FAILED', message)`. The task id
+is available to the query as `##flow.TASK_ID##`, so it can be handed to the
+external system.
+
+* **Done when:** the callback arrives, or the task times out (TIMED_OUT).
+* **Pool slot:** released when the task yields, unless the target sets
+  `concurrency_track_yielded` (or the task `track_yielded`), so a few worker
+  connections can keep many long external jobs in flight.
+* **Use it for:** long or external work you don't want holding a database
+  connection: serverless functions, external APIs and webhooks, jobs on other
+  systems, and in flow, nodes that spawn child flows (`steps_to_flow`). The
+  demo `demo.stress_async_callbacks` runs this way.
+* **Variants:** push with `_run_type := 'EXECUTE_NOASYNC'` to run a task on
+  an asynchronous-finish target as style 1, completing when its query returns.
+* **Example:** `async.task('CALL invoke_lambda(''resize'', ##flow.TASK_ID##)', 'LAMBDA')`
+
+### 3. No routine, normal target: "queue, fetch and forget"
+
+Nothing is executed. The orchestrator moves the task to RUNNING within the
+target's pool limit, and a consumer claims it with `async.get_tasks()` or
+`CALL async.get_tasks_wait()`; claiming marks it finished.
+
+* **Done when:** fetched. There is no acknowledgement and no failure state.
+* **Delivery:** at most once. If the consumer dies after fetching, the task
+  is gone.
+* **Pool slot:** released on the orchestrator's next cycle after the fetch.
+* **Throughput:** about 7,700 tasks/s with 4 consumers, paced by the
+  orchestrator.
+* **Use it for:** best-effort signals where a lost message is acceptable or
+  is corrected later: notifications, cache invalidation, "something changed"
+  events for an external process.
+* **Watch out:** nothing is acknowledged, so there is no failure record for
+  work a consumer couldn't do.
+
+### 4. No routine, asynchronous-finish target: "queue, fetch and acknowledge"
+
+Like style 3, but fetching marks the task YIELDED, and the consumer reports
+the outcome with `async.finish()`.
+
+* **Done when:** the consumer calls `async.finish(ids, 'FINISHED')` or
+  `async.finish(ids, 'FAILED', reason)`. A task fetched but not finished, or
+  never fetched, finishes as TIMED_OUT when its timeout passes, and can be
+  re-queued with `async.restart_task()`. async does not redeliver on its own.
+* **Pool slot:** held from dispatch until finished or timed out, so
+  `max_concurrency` limits how many tasks are in flight with consumers.
+* **Throughput:** about 7,700 tasks/s with 4 consumers claiming and
+  acknowledging 500 at a time.
+* **Use it for:** work done by processes outside PostgreSQL (application
+  workers, GPU jobs, email or file processing) where you need to know whether
+  each task succeeded, keep a failure record, and time out stuck work. This is
+  the closest to pgmq.
+
+### Choosing
+
+1. **Can the work be done by SQL in a database async can reach?** Use a
+   routine (styles 1 and 2): async runs it, records the outcome and enforces
+   timeouts, at the highest throughput.
+   * Does it finish when the query returns? **Style 1.**
+   * Does the query only start work that finishes elsewhere, later? **Style 2.**
+2. **Is the work done by a program that pulls work from a queue?** Use no
+   routine (styles 3 and 4).
+   * Do you need to know it succeeded, retry failures, or time out stuck
+     work? **Style 4.**
+   * Is losing a task when a consumer crashes acceptable? **Style 3.**
+
+The same target setting (`asynchronous_finish`) decides between 1 and 2, and
+between 3 and 4; a target can serve both routine and no-routine tasks.
+
 ## Running tasks
 
 ```sql
@@ -339,7 +527,7 @@ async.push_tasks(
 
 | Field | Meaning |
 |---|---|
-| `query` | the SQL to run (required) |
+| `query` | the SQL to run; NULL for a task an external consumer fetches with `async.get_tasks()` (see [Four ways to run a task](#four-ways-to-run-a-task)) |
 | `target` | where to run it (required) |
 | `task_data` | JSON carried with the task (opaque to async) |
 | `priority` | default 0; lower runs first; negative values are reserved for the orchestrator |
@@ -390,7 +578,8 @@ SELECT async.push_tasks(array[
 | `async.cancel(task_ids BIGINT[], error_message TEXT DEFAULT 'manual cancel')` | cancel tasks, interrupting running queries where possible |
 | `async.defer(task_ids BIGINT[], duration INTERVAL)` | release tasks and re-run them after `duration` (polling / "sensor" patterns) |
 | `async.restart_task(task_id BIGINT)` | put a finished task back on the queue |
-| `async.get_tasks(target, limit, timeout)` | for tasks with no query: hand them to an external worker, which must then `finish` them |
+| `async.get_tasks(target, limit)` | for tasks with no query: claim up to `limit` of them for an external consumer, without waiting. On asynchronous-finish targets the consumer must then `finish` them; see [Queue mode](#queue-mode-tasks-without-a-query) |
+| `CALL async.get_tasks_wait(target, limit, timeout, tasks)` | the same, waiting up to `timeout` for work and committing between attempts; returns a JSONB array |
 
 All of these also work from a client database (they forward to the server).
 
@@ -399,11 +588,150 @@ All of these also work from a client database (they forward to the server).
 ```
 READY ──► RUNNING ──► FINISHED   (finish_status FINISHED / FAILED / TIMED_OUT / CANCELED / DOA)
                  └──► YIELDED ──► FINISHED   (asynchronous finish: waiting for async.finish())
+
+RUNNING means "query running" for tasks with a routine, and "available to
+async.get_tasks()" for tasks without one; see Four ways to run a task.
       ◄── DEFERRED (eligible again after the deferral interval)
 ```
 
 `async.task_execution_state(task)` returns `READY`, `RUNNING`, `YIELDED` or
 `FINISHED`; `finish_status` records how a finished task ended.
+
+## Queue mode: tasks without a query
+
+This section covers styles 3 and 4 of [Four ways to run a task](#four-ways-to-run-a-task) in detail.
+
+These styles are much less proven than tasks with a routine; everything here
+comes from focused tests and the `demo.stress_queue` stress flow in the
+pgflow console, not production use.
+
+A task pushed with a NULL query is never sent through dblink. The
+orchestrator still schedules it, but the work is done by external consumers
+that claim it with `FOR UPDATE SKIP LOCKED`. This is the pgmq-style use of
+async: the queue, priorities, concurrency limits, timeouts and history are
+async's, the processing is yours.
+
+| Call | Does |
+|---|---|
+| `async.get_tasks(target, limit)` | claims up to `limit` available tasks and returns them (`task_id`, `priority`, `times_up`, `task_data`), or nothing. Never waits |
+| `CALL async.get_tasks_wait(target, limit, timeout, tasks)` | claims, retrying every 0.1 s until it gets tasks or `timeout` (default 30 s) passes. Returns them in `tasks`, a JSONB array, or NULL. Commits after every attempt, like `async.tail()`, so it must be a top-level `CALL` (or called from a procedure or `DO` block that is), not inside an explicit transaction block |
+
+Neither waits inside a statement on purpose: a statement that sleeps keeps
+its snapshot, and a consumer holding a snapshot keeps vacuum from cleaning the
+task, worker and pool tracker tables the orchestrator rewrites every cycle,
+slowing every orchestrator cycle. If you write your own waiting loop around
+`get_tasks()`, commit before you sleep.
+
+```sql
+-- producer
+SELECT async.push_tasks(array_agg(async.task(NULL, 'MYQUEUE', jsonb_build_object('order_id', id))))
+FROM new_orders;
+
+-- consumer loop (asynchronous-finish target): claim, work, acknowledge
+DO $$
+DECLARE
+  _tasks JSONB;
+  _ids BIGINT[];
+BEGIN
+  LOOP
+    _tasks := NULL;
+    CALL async.get_tasks_wait('MYQUEUE', 100, '30 seconds', _tasks);
+    CONTINUE WHEN _tasks IS NULL;
+
+    -- ... do the work for each element of _tasks ...
+
+    _ids := ARRAY(SELECT (t->>'task_id')::BIGINT FROM jsonb_array_elements(_tasks) t);
+    PERFORM async.finish(_ids, 'FINISHED', NULL);   -- or 'FAILED', 'reason'
+    COMMIT;
+  END LOOP;
+END $$;
+```
+
+The target needs no connection string.
+
+### How it behaves
+
+Tested against the code in this repository (PostgreSQL 19, 2026-11-30):
+
+* **Push → READY → RUNNING → claimed.** The orchestrator moves READY tasks
+  to RUNNING within a cycle (2–4 ms when idle), taking a slot in the target's
+  concurrency pool and setting `times_up` (the target's `default_timeout`, else
+  the control default). Only RUNNING tasks can be claimed, in `priority`,
+  `entered` order.
+* **Consumers see at most `max_concurrency` tasks.** This is how async
+  enforces pool limits. With 3,000 tasks pushed to a 2,000 slot target, 2,000
+  were claimable and 1,000 stayed READY until claims freed slots. Unlike pgmq,
+  the backlog beyond the pool size is not visible to consumers; size the pool
+  for the number of tasks you want in flight.
+* **Asynchronous-finish targets (fetch and acknowledge):** claiming marks the
+  task YIELDED; it keeps its pool slot until the consumer calls
+  `async.finish(ids, 'FINISHED' | 'FAILED', message)`. A task claimed but not
+  finished, or never claimed, finishes as `TIMED_OUT` (failed, "Canceling due
+  to time out") when `times_up` passes, and its slot is released. Re-queue it
+  with `async.restart_task`. A late `async.finish` on a timed-out task is
+  ignored silently.
+* **Normal targets (fetch and forget, at most once):** claiming finishes the
+  task (`processed` set, `finish_status` NULL); its slot is released on the
+  orchestrator's next cycle. If the consumer dies after claiming, the task is
+  gone.
+* **Concurrent consumers** are safe on both kinds of target: in tests, 4
+  consumers drained 20,000 tasks with every task delivered exactly once and
+  the pool tracker back to zero.
+
+Measured draining 20,000 tasks, 4 consumers claiming 500 at a time with
+`get_tasks_wait`:
+
+| Target | Throughput |
+|---|---|
+| normal (fetch and forget) | about 7,700 tasks/s |
+| asynchronous finish (claim + `async.finish`) | about 7,700 tasks/s |
+
+`demo.stress_queue` in the pgflow console runs the same check at 100,000
+tasks with consumers as flow steps: in one run each, acknowledged mode drained
+at about 5,900 tasks/s and fetch-and-forget at about 3,700 tasks/s (both
+including the slow first seconds after the burst), every task delivered
+exactly once, pool tracker back to zero.
+
+### Things to know
+
+* **Supply is paced by the orchestrator.** Claims free pool slots through
+  the orchestrator (an internal query for fetch and forget, `async.finish` for
+  acknowledged tasks), and only then are more READY tasks dispatched. After a
+  burst, the orchestrator's first cycles can be slow until light maintenance
+  re-analyzes `task_running` (see [Performance](#performance)); a consumer
+  that gives up after a few empty polls can quit while work is still queued.
+  Stop consumers when the work is done, not when a poll comes back empty.
+* **`get_tasks_wait` commits.** The claim is committed before the tasks are
+  returned, so the caller can't roll it back: on an asynchronous-finish target
+  an abandoned claim times out; on a normal target it is lost.
+* **Not supported:** `yield_upon_finish` and `track_yielded` (noted in the
+  code; claimed tasks on an asynchronous-finish target always keep their pool
+  slot until finished); the target and concurrency pool are assumed to be the
+  same.
+
+### Changes from the earlier version
+
+Tests of the earlier `async.get_tasks(target, limit, timeout)` found, and this
+version fixes:
+
+* It waited inside the call, holding the caller's snapshot for up to the
+  timeout (30 s by default) and so holding back vacuum of the tables the
+  orchestrator depends on. It now never waits; `get_tasks_wait` commits
+  between attempts.
+* Concurrent consumers on a normal target failed with SQLSTATE 40001 ("tuple
+  to be locked was already moved to another partition due to concurrent
+  update"): a claim moves the row from `task_running` to `task_complete`, and
+  `SKIP LOCKED` can't skip a row that moved. The claim now retries
+  internally.
+* Every claim on an asynchronous-finish target queued a malformed pool
+  tracker update (`workers = workers -  WHERE ...`) that failed and was
+  logged as a WARNING. Only claims that finish tasks queue one now.
+* `processed` / `yielded` were stamped with the caller's transaction start,
+  before the task was even pushed when the caller had waited; they are now the
+  claim time.
+* It polled once a second; `get_tasks_wait` polls every 0.1 s. With the
+  other fixes, 4 consumers went from about 2,760 to 7,700 tasks/s (fetch and
+  forget) and from about 1,470 to 7,700 tasks/s (acknowledged).
 
 ## Monitoring
 
@@ -442,15 +770,118 @@ connection strings are masked for non-admins.
 
 ## Performance
 
-Measured on PostgreSQL 16 in a small container, one workload at a time (the
-stress flows in the pgflow console's `sql/demo_flows.sql`):
+### What was measured
 
-| Workload | Throughput |
+Measured on 2026-11-30 with the stress flows in the pgflow console
+(`lib/flow/ui/sql/demo_flows.sql`), on an Apple M3 laptop running PostgreSQL
+19 in Docker Desktop (8 CPUs, 8 GB, default `shared_buffers`), one workload at
+a time, with nothing else polling the database. The target had 32 slots
+(`DEMO_WIDE`); `async.control.workers` was 50.
+
+Two different things are measured, and they are reported separately:
+
+* **Processing rate:** tasks run and finished per second. Every task is a
+  real query sent to a target connection through dblink; the orchestrator
+  waits for the result, records it, and enforces pools and timeouts.
+  Reported as the aggregate (tasks ÷ wall time, first push to last finish) and
+  as the peak and median of the per-second finish counts. The peak shows what
+  the orchestrator sustains once it is up to speed.
+* **Push rate:** tasks put on the queue per second by `async.push_tasks()`.
+  Queuing work does not get it done, so the push rate is not a throughput
+  figure; it is listed because it is the fair counterpart to the "batched"
+  numbers other queues publish (see below).
+
+| Workload | Result |
 |---|---|
-| 10,000 raw `SELECT 0` tasks, 32 slot target | ~890 tasks/s |
-| 2,000 flow steps, 32 slot target | ~870 tasks/s |
-| 1,000 asynchronous-finish tasks completed by callbacks | ~290 tasks/s |
+| 100,000 `SELECT 0` tasks (`demo.stress_async_select`), processing | 7,500–10,400 tasks/s aggregate once plans are realigned; about 7,000 on average with no manual `ANALYZE` (default `light_maintenance_sleep` of 5 seconds, see below); per-second peaks 9,900–12,800 |
+| same, push (`push_tasks`, 10 calls of 10,000) | 90,000–103,000 tasks/s (100,000 queued in about 1 s) |
+| 100,000 single-row `INSERT` tasks (`demo.stress_async_insert`) | about 10% slower than `SELECT 0` measured back to back (2,545 vs 2,819 tasks/s)\* |
+| 100,000 flow steps over a 100 node tree (`demo.stress_step_tree_select`, steps do `PERFORM 0`) | about 56% of the async rate measured back to back (1,591 vs 2,819 tasks/s)\*: flow's per-step bookkeeping |
 | orchestrator loop when idle | < 1 ms |
+
+\* Measured earlier the same day while a console was polling the database,
+which lowered every rate; only the relative difference is meaningful.
+
+So **more than 10,000 tasks per second is reachable for trivial tasks** on
+modest hardware, with a single orchestrator. Real tasks are usually limited by
+the work they do, not by async.
+
+### Things that changed the numbers by 2x to 50x
+
+* **Query plans after a surge.** When `async.task_running` has been empty, the
+  orchestrator's cached plans are built for an empty table. A sudden burst of
+  100,000 tasks then runs on those plans until autovacuum's auto-analyze
+  catches up: in one run dispatch took about 150 ms and reaping about 60 ms
+  per cycle, holding throughput at about 155 tasks/s for 30 seconds, then both
+  fell to about 0.2 ms and throughput jumped to 12,000 tasks/s. Run
+  `ANALYZE async.task_running` after pushing a large batch, especially when
+  benchmarking, or expect the first seconds (sometimes tens of seconds) of a
+  burst to be slow. Of 8 runs without it, 3 stalled this way; of 8 runs with
+  it, none did.
+
+  **Light maintenance does this for you**, by running `VACUUM ANALYZE
+  async.task_running` every `light_maintenance_sleep` while there is work.
+  The default is now 5 seconds (it was 1 minute; existing installs keep
+  their configured value), which catches a surge within seconds:
+
+  | `light_maintenance_sleep`, no manual `ANALYZE` | Aggregate tasks/s (100,000 `SELECT 0`) | Long stalls |
+  |---|---|---|
+  | 1 minute (old default), 4 runs | 2,555–9,802, average 4,598 | 3 of 4 runs held at about 155 tasks/s for 20–30 s |
+  | 5 seconds (default), 6 runs | 6,049–8,500, average 6,974 | none; at most 4–6 slow seconds at the start |
+  | (manual `ANALYZE` right after each push, 4 runs) | 7,564–8,873, average 8,264 | none |
+
+  Peak per-second rates were the same in all three (about 10,000–12,000).
+* **Long transactions near the task tables.** A task that polled
+  `async.task_running` in a loop inside one transaction pinned an old snapshot;
+  vacuum could not prune the dead rows the orchestrator produces, and reaping
+  and finishing slowed about 100x (about 130 tasks/s). Commit between polls
+  (procedures called with a top-level `CALL`, which is how async runs task
+  queries, may `COMMIT`).
+* **Monitoring queries over the task history.** Dashboards that count or
+  sort `async.task_complete` on every refresh compete with the orchestrator
+  and get slower as history grows. Two causes found in the pgflow console:
+  `async.interval_pretty()` was not declared `IMMUTABLE`, which stopped the
+  planner from flattening views that use it, so "latest 100 tasks" sorted the
+  whole table (4 s → 1.4 ms once fixed); and a per-minute chart that rescanned
+  the table once per minute (2.4 s). The console now keeps per-minute counts
+  in a rollup table instead (see the pgflow console README).
+* **Docker's 64 MB `/dev/shm`.** Parallel queries under load failed with
+  `could not resize shared memory segment ... No space left on device`. Give
+  the container more (`shm_size: 1g`).
+* **Lost deferrals on older versions.** Before the reaper fix (see
+  `lib/patches/PATCHES.md`), `flow.defer()` requests could be dropped under
+  load, so sensors moved on early. Re-run the install scripts to upgrade.
+
+### Compared with other PostgreSQL-backed queues
+
+Published figures, each measured differently, on different hardware:
+
+| System | Published figure | What it measures |
+|---|---|---|
+| Graphile Worker | about 15,600 jobs/s without batching; about 183,000 jobs/s with batched job creation [1]; "over 10,000 jobs per second" [2] | no-op jobs in Node.js workers, workers and database on one machine |
+| Que | about 7,700 jobs/s [3] | Ruby workers, GoCardless queue shootout (an older benchmark) |
+| PGMQ | about 7,000 msgs/s one message at a time; over 150,000 msgs/s written in batches of 100 [4]; about 4,900 msgs/s in a third-party production test [5] | messages enqueued and read |
+| async | 7,500–10,400 tasks/s processed (peaks to 12,800); 90,000–103,000 tasks/s pushed | each task a real query on a separate connection |
+
+Read the comparison with care:
+
+* **Batched figures measure enqueueing.** Stuffing a queue with work that is
+  done later accomplishes nothing by itself; async's equivalent is the push
+  rate above, which is in the same range as the batched figures.
+* **Job queues measure no-op handlers.** Their unbatched figures are the
+  closer comparison, and async's processing rate sits in the same range while
+  doing more per task (a real query and result per task, pools, timeouts,
+  history).
+* **async has one orchestrator.** Throughput is bounded by the orchestrator's
+  cycle time times the slots it can fill per cycle, not by adding worker
+  processes. More slots per target and faster single-core performance raise
+  the ceiling.
+
+[1]: https://worker.graphile.org/docs/performance "Graphile Worker: Performance"
+[2]: https://worker.graphile.org/docs/scaling "Graphile Worker: Scaling"
+[3]: https://github.com/gocardless/queue-shootout "GoCardless queue-shootout"
+[4]: https://postgresweekly.com/link/148955/web "Could we build a message queue that can scale to Twitter… on Postgres? (Tembo, PGMQ)"
+[5]: https://dev.to/michael_sun_18a5c4c96768d/postgres-skip-locked-at-5k-messagessecond-vs-rabbitmq-our-production-benchmark-numbers-36h "Postgres SKIP LOCKED at 5K messages/second vs RabbitMQ"
 
 ## FAQ
 
@@ -479,16 +910,18 @@ default.)
 **Q: Can async run on its own database, or does it have to run on my normal
 database?**
 
-A: Either. Async is designed to run inside an existing database or on a
-dedicated one; see [Installation](#installation). Each approach has
-obvious benefits, depending on circumstances.
+A: Either, and a third option sits between them: inside an existing
+application database, as a standalone database on an existing server, or on a
+fully standalone server. See [Where to install it](#where-to-install-it) for
+the trade-offs.
 
 **Q: How fast is async? Aren't databases slow?**
 
-A: Async should handle hundreds to thousands of tasks per second (see
-[Performance](#performance)), perhaps tens of thousands on good hardware. It
-isn't designed to be a zero-latency messaging queue or to scale to millions of
-concurrent tasks. Unless the tasks are extremely short, it scales to a very
+A: On a laptop, a single orchestrator processes about 10,000 trivial tasks
+per second, and queues about 100,000 per second (see
+[Performance](#performance)). Real tasks are usually limited by the work they
+do. It isn't designed to be a zero-latency messaging queue or to scale to
+millions of concurrent tasks. Unless the tasks are extremely short, it scales to a very
 large amount of work distributed across multiple servers, and is unlikely to
 be the bottleneck. It benefits greatly from fast CPUs, and doesn't need much
 storage or memory unless a long task history is kept.

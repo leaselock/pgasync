@@ -443,23 +443,39 @@ END;
 $$ LANGUAGE PLPGSQL SECURITY DEFINER;
 
 
-/* Gets tasks with no routine.  When there is no query to call, the presumption 
- * is that the client service is managing invocation and possibly threading. 
- * However, concurrency pool limits remain enforced.  
+/* Tasks with no routine (NULL query).  Async never executes these; external
+ * consumers fetch them and do the work.  Concurrency pool limits remain
+ * enforced: only tasks the orchestrator has dispatched (RUNNING, at most the
+ * pool size) can be fetched.
  *
- * Each task returned must be marked complete before the timeout or it will be 
- * assumed failed.
+ * On a normal target a fetched task is finished by the fetch (at most once
+ * delivery).  On an asynchronous finish target it is YIELDED and must be
+ * finished with async.finish() before its timeout, or it finishes as
+ * TIMED_OUT.
  *
- * Getting tasks in this way is only possible for for asynchronous targets.  
- * async.get_tasks can be called from multiple threads but not for the same 
- * target.  If concurrent execution is needed, it is the client's responsibility
- * to dispatch work to multiple threads locally and ensure that
- * the finish function is ultimately called.
+ * Any number of consumers may fetch from the same target concurrently; rows
+ * are claimed with FOR UPDATE SKIP LOCKED.
+ *
+ * Neither call waits inside a statement: a statement that sleeps holds its
+ * snapshot, which keeps vacuum from cleaning the task, worker and pool
+ * tracker tables the orchestrator churns, slowing every orchestrator cycle.
+ *
+ *   async.get_tasks(target, limit)   claim up to limit tasks now; returns
+ *                                    nothing if none are available
+ *   CALL async.get_tasks_wait(target, limit, timeout, tasks)
+ *                                    claim, waiting up to timeout; commits
+ *                                    after every attempt (like async.tail()),
+ *                                    so must be a top-level CALL, not inside
+ *                                    a transaction block.  tasks is a JSONB
+ *                                    array of the claimed tasks, or NULL.
  */
+
+/* the earlier, waiting form */
+DROP FUNCTION IF EXISTS async.get_tasks(TEXT, INT, INTERVAL);
+
 CREATE OR REPLACE FUNCTION async.get_tasks(
   _target TEXT,
   _limit INT DEFAULT 1,
-  _timeout INTERVAL DEFAULT '30 seconds',
   task_id OUT BIGINT,
   priority OUT INT,
   times_up OUT TIMESTAMPTZ,
@@ -471,22 +487,42 @@ BEGIN
     RETURN QUERY SELECT * FROM dblink(
       async.server(), 
       format(
-        'SELECT * FROM async.get_tasks(%s, %s, %s)',
+        'SELECT * FROM async.get_tasks(%s, %s)',
         quote_literal($1),
-        quote_literal($2),
-        quote_literal($3))) AS R(
+        quote_literal($2))) AS R(
           task_id BIGINT,
-          priorty INT,
+          priority INT,
           times_up TIMESTAMPTZ,
           task_data JSONB);
 
     RETURN;
   END IF;
 
-  RETURN QUERY SELECT * FROM async.get_tasks_internal(
-    _target, 
-    _limit, 
-    _timeout);
+  RETURN QUERY SELECT * FROM async.get_tasks_internal(_target, _limit);
+END;
+$$ LANGUAGE PLPGSQL;
+
+CREATE OR REPLACE PROCEDURE async.get_tasks_wait(
+  _target TEXT,
+  _limit INT DEFAULT 1,
+  _timeout INTERVAL DEFAULT '30 seconds',
+  tasks INOUT JSONB DEFAULT NULL) AS
+$$
+DECLARE
+  _started TIMESTAMPTZ := clock_timestamp();
+BEGIN
+  LOOP
+    SELECT jsonb_agg(to_jsonb(g) ORDER BY g.priority, g.task_id) INTO tasks
+    FROM async.get_tasks(_target, _limit) g;
+
+    /* make the claim permanent and drop the snapshot before sleeping */
+    COMMIT;
+
+    EXIT WHEN tasks IS NOT NULL
+      OR clock_timestamp() - _started >= _timeout;
+
+    PERFORM pg_sleep(0.1);
+  END LOOP;
 END;
 $$ LANGUAGE PLPGSQL;
 
