@@ -169,7 +169,8 @@ CREATE OR REPLACE VIEW async.v_server_info AS
     async.interval_pretty(since_commit_time) AS since_commit_time,
     w.*,
     p.*,
-    r.*
+    r.*,
+    x.*
   FROM
   (
     SELECT 
@@ -247,53 +248,112 @@ CREATE OR REPLACE VIEW async.v_server_info AS
   ) p ON true
   LEFT JOIN
   (
-    WITH running AS
+    /* Counted without reading all of task_running: with a large backlog
+     * every status read was a full scan (async 4.0).  Pending tasks come
+     * from the index async fetches them with, up to 100001 ("100,000+");
+     * started tasks (running or yielded) are few, and read once.
+     */
+    WITH started AS MATERIALIZED
     (
-      SELECT * 
-      FROM async.task
-      WHERE 
-        processed IS NULL
-        AND concurrency_pool IS NOT NULL      
+      SELECT t.task_id, t.query, t.consumed, t.yielded
+      FROM async.task_running t
+      WHERE
+        (t.consumed IS NOT NULL OR t.yielded IS NOT NULL)
+        AND t.concurrency_pool IS NOT NULL
     )
     SELECT
-      a.*,
+      q.pending_tasks + s.yielded_tasks + s.running_tasks AS unfinished_tasks,
+      q.pending_tasks,
+      s.yielded_tasks,
+      s.running_tasks,
+      (
+        SELECT async.interval_pretty(now() - t.entered)
+        FROM async.task_running t
+        WHERE
+          async.task_execution_state(t) = 'READY'
+          AND t.concurrency_pool IS NOT NULL
+        ORDER BY t.task_id
+        LIMIT 1
+      ) AS longest_pending_task_duration,
       r.task_id AS longest_running_task_id,
       r.query AS longest_running_task_query,
-      longest_running_task_duration
+      r.longest_running_task_duration
     FROM
     (
-      SELECT 
-        COALESCE(COUNT(*), 0) AS unfinished_tasks,
-        COALESCE(COUNT(*) FILTER (
-          WHERE 
-            r.consumed IS NULL
-            AND r.yielded IS NULL), 0) AS pending_tasks,
-        COALESCE(COUNT(*) FILTER (
-          WHERE r.yielded IS NOT NULL), 0) AS yielded_tasks,
-        COALESCE(COUNT(*) FILTER (
-          WHERE r.consumed IS NOT NULL AND r.yielded IS NULL), 0)
-          AS running_tasks,
-        async.interval_pretty(max(now() - r.entered) FILTER(
-          WHERE 
-            r.consumed IS NULL
-            AND r.yielded IS NULL))
-          AS longest_pending_task_duration      
-      FROM running r
-    ) a
+      SELECT count(*) AS pending_tasks
+      FROM
+      (
+        SELECT 1
+        FROM async.task_running t
+        WHERE
+          async.task_execution_state(t) = 'READY'
+          AND COALESCE(t.source, '') != 'async.finish'
+          AND t.concurrency_pool IS NOT NULL
+        LIMIT 100001
+      ) x
+    ) q
+    CROSS JOIN
+    (
+      SELECT
+        count(*) FILTER (WHERE yielded IS NOT NULL) AS yielded_tasks,
+        count(*) FILTER (WHERE yielded IS NULL) AS running_tasks
+      FROM started
+    ) s
     LEFT JOIN
     (
-      SELECT 
-        r.*,
-        async.interval_pretty(now() - r.consumed) 
+      SELECT
+        st.task_id,
+        st.query,
+        async.interval_pretty(now() - st.consumed)
           AS longest_running_task_duration
-      FROM running r
-      WHERE 
-        consumed IS NOT NULL
-        AND yielded IS NULL
-      ORDER BY consumed
+      FROM started st
+      WHERE st.consumed IS NOT NULL AND st.yielded IS NULL
+      ORDER BY st.consumed
       LIMIT 1
     ) r ON true
-  ) r ON true;
+  ) r ON true
+  LEFT JOIN
+  (
+    /* The oldest snapshot in this database: while a transaction (or one
+     * long statement) holds it, vacuum can't remove the dead rows the
+     * orchestrator leaves, and every cycle slows down, worst on its small,
+     * busy tables.  A session, or a prepared transaction, which holds
+     * vacuum back the same way.  The reader's own query isn't counted.
+     */
+    SELECT
+      o.kind AS oldest_snapshot_kind,
+      now() - o.since AS oldest_snapshot_age,
+      o.pid AS oldest_snapshot_pid,
+      o.who AS oldest_snapshot_user,
+      o.what AS oldest_snapshot_query
+    FROM
+    (
+      SELECT
+        'session'::TEXT AS kind,
+        a.xact_start AS since,
+        a.pid,
+        a.usename::TEXT AS who,
+        left(a.query, 200) AS what,
+        age(a.backend_xmin) AS xid_age
+      FROM pg_stat_activity a
+      WHERE
+        a.datname = current_database()
+        AND a.backend_xmin IS NOT NULL
+        AND a.pid != pg_backend_pid()
+      UNION ALL
+      SELECT
+        'prepared transaction',
+        pt.prepared,
+        NULL,
+        pt.owner::TEXT,
+        pt.gid,
+        age(pt.transaction)
+      FROM pg_prepared_xacts pt
+      WHERE pt.database = current_database()
+    ) o
+    ORDER BY o.xid_age DESC
+    LIMIT 1
+  ) x ON true;
 
 CREATE OR REPLACE FUNCTION async.tail_once(
   _server_log_id BIGINT DEFAULT NULL,

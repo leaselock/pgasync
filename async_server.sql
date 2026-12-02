@@ -12,7 +12,7 @@
 DO
 $version_check$
 DECLARE
-  _major INT := 3;
+  _major INT := 4;
   _installed TEXT;
 BEGIN
   IF to_regclass('async.control') IS NULL
@@ -68,7 +68,7 @@ CREATE TABLE async.control
   pid INT, /* pid of main background process */
   busy_sleep FLOAT8 DEFAULT 0.0001,
 
-  light_maintenance_sleep INTERVAL DEFAULT '5 seconds'::INTERVAL,
+  light_maintenance_sleep INTERVAL DEFAULT '2 seconds'::INTERVAL,
   last_light_maintenance TIMESTAMPTZ,
 
   default_concurrency_pool_workers INT DEFAULT 4,
@@ -175,7 +175,13 @@ $$
 $$ LANGUAGE SQL IMMUTABLE;
 
 
-CREATE TABLE async.task_running PARTITION OF async.task FOR VALUES IN (NULL);
+/* vacuum_truncate off on the orchestrator's hot tables: they shrink and
+ * grow back with every burst, and vacuum's truncation needs an exclusive
+ * lock on a table every orchestrator cycle uses, which stalled processing
+ * for seconds at a time (async 4.0).
+ */
+CREATE TABLE async.task_running PARTITION OF async.task FOR VALUES IN (NULL)
+  WITH (vacuum_truncate = off);
 CREATE UNIQUE INDEX ON async.task_running(task_id);
 
 CREATE TABLE async.task_complete PARTITION OF async.task DEFAULT;
@@ -216,7 +222,7 @@ CREATE UNLOGGED TABLE async.worker
   target TEXT REFERENCES async.target,
   task_id INT,
   running_since TIMESTAMPTZ
-);
+) WITH (vacuum_truncate = off);
 
 /* initialized from configuration */
 CREATE TABLE async.concurrency_pool
@@ -230,7 +236,7 @@ CREATE UNLOGGED TABLE async.concurrency_pool_tracker
   concurrency_pool TEXT PRIMARY KEY,
   workers INT,
   max_workers INT DEFAULT 8
-);
+) WITH (vacuum_truncate = off);
 
 CREATE INDEX ON async.concurrency_pool_tracker(
   concurrency_pool, workers, max_workers)
@@ -2565,7 +2571,7 @@ DECLARE
   _did_stuff BOOL DEFAULT FALSE;
 
   _back_off INTERVAL DEFAULT '30 seconds';
-  _stats_output_frequency INTERVAL DEFAULT '1 second';
+  _stats_output_frequency INTERVAL DEFAULT '.1 second';
   _print_stats BOOL DEFAULT false;
   _print_stats_period FLOAT8;
 BEGIN
@@ -2860,4 +2866,4 @@ $code$;
 /* the installed server version: keep this the last statement in the file,
  * and keep it equal to the one at the end of async.sql
  */
-UPDATE async.control SET version = '3.2';
+UPDATE async.control SET version = '4.0';

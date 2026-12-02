@@ -308,6 +308,7 @@ part) and `async.control.version` (server part).
 
 | Version | Changes |
 |---|---|
+| 4.0 | `vacuum_truncate` off on `task_running`, `worker` and `concurrency_pool_tracker` (vacuum's truncation of these hot tables took exclusive locks that stalled processing for seconds); `light_maintenance_sleep` defaults to 2 seconds (existing installs keep their configured value); `v_server_info` reports the oldest snapshot in the database (`oldest_snapshot_*`), and counts pending tasks from an index, up to 100,001, instead of reading all of `task_running` |
 | 3.2 | the orchestrator's hottest path: `run_tasks()` and `finish_internal()` collect each cycle's tasks in a `jsonb[]` instead of appending to a jsonb array, which copied everything appended so far on every append (quadratic in the tasks per cycle); measured at 100 workers, about 30% more plain tasks per second.  `finish_internal()` updates each task and manages the pool count in one statement instead of two: a task that releases its slot without finishing (yielding untracked, deferred, paused) is written once, not twice |
 | 3.1 | `async.set_pool_limit()` ([changing a pool's limit while the orchestrator runs](#changing-a-pools-limit-while-the-orchestrator-runs)); paused tasks (`async.finish(…, 'PAUSED')`) release their pool slot, as deferred ones do, instead of keeping it, which could leave a pool's count high, or negative after a restart; light maintenance logs a negative pool count as a `WARNING` before resetting it |
 | 3.0 | [task counts](#task-counts) per minute: `async.task_minute`, `async.task_count_state`, `async.count_tasks()`, `async.minute_counts()`, `async.first_task_since()`; the client part has no changes but moves to 3.0 with the server |
@@ -450,7 +451,7 @@ Async is configured with JSON via `async.configure()`:
 | `idle_sleep` | 0.1 | seconds to sleep when there's nothing to do |
 | `default_timeout` | 1 hour | tasks running longer are cancelled and fail (`TIMED_OUT`) |
 | `task_keep_duration` | 30 days | how long finished tasks are kept |
-| `light_maintenance_sleep` | 5 seconds | interval for light maintenance (`VACUUM ANALYZE` of `task_running`, worker and pool tables, while there is work). Short enough to replan soon after a burst of new tasks; see [Query plans after a burst](#query-plans-after-a-burst). (The default was 1 minute; existing installs keep their configured value: `UPDATE async.control SET light_maintenance_sleep = '5 seconds'` to change it.) |
+| `light_maintenance_sleep` | 2 seconds | interval for light maintenance (`VACUUM ANALYZE` of `task_running`, worker and pool tables, while there is work). Short enough to replan soon after a burst of new tasks, and to keep the busy tables small; see [Query plans after a burst](#query-plans-after-a-burst) and [A million tasks](#a-million-tasks-async-32). (The default was 1 minute before 2.0 and 5 seconds before 4.0; existing installs keep their configured value: `UPDATE async.control SET light_maintenance_sleep = '2 seconds'` to change it.) |
 | `synchronous_commit` | `off` | `synchronous_commit` for the orchestrator's own transactions, set by `async.main()` when it starts (restart the orchestrator after changing it): `on`, `off`, `local`, `remote_write`, `remote_apply`, or NULL to inherit the server, database or role setting. Every orchestrator cycle that changes anything commits, and waiting for the WAL flush on each one limits the cycle rate. With `off`, a crash can lose the last fraction of a second of orchestrator bookkeeping; the crash also drops every worker connection, and startup cleanup (`async.main()`, and `flow.async_startup()` for pgflow) reconciles running tasks either way. Work on targets and client calls such as `push_tasks()` and `finish()` keep their own setting. With synchronous replicas, `local` skips the replica wait but still flushes locally. Installs upgraded from 1.0 get NULL, so they keep the setting they had. |
 | `heavy_maintenance_sleep` | 24 hours | interval for heavy maintenance (purging old tasks, …) |
 | `self_target` | `async.self` | name of the internal target the orchestrator uses for its own work |
@@ -856,7 +857,7 @@ version fixes:
 
 | Object | Shows |
 |---|---|
-| `async.v_server_info` | orchestrator status ("running (healthy)", "paused", "Not running", …), PID, uptime, loop timing, worker / pool / task counts, longest-running task |
+| `async.v_server_info` | orchestrator status ("running (healthy)", "paused", "Not running", …), PID, uptime, loop timing, worker / pool / task counts (pending counted up to 100,001), longest-running task, and the oldest snapshot in the database (`oldest_snapshot_age`, `_kind`, `_pid`, `_user`, `_query`): while one is held, vacuum can't clean up after the orchestrator |
 | `async.v_worker_info` | each worker slot and the task it is running |
 | `async.v_concurrency_pool_info` | pool usage and the tasks holding slots |
 | `async.v_target_status` | per-target counts for the last 24 hours |
@@ -987,8 +988,14 @@ limited by the work they do, not by async.
   `async.interval_pretty()` was not declared `IMMUTABLE`, which stopped the
   planner from flattening views that use it, so "latest 100 tasks" sorted the
   whole table (4 s → 1.4 ms once fixed); and a per-minute chart that rescanned
-  the table once per minute (2.4 s). The console now keeps per-minute counts
-  in a rollup table instead (see the pgflow console README).
+  the table once per minute (2.4 s). async now keeps per-minute counts itself
+  ([task counts](#task-counts)).
+* **Vacuum truncating the busy tables.** `task_running`, `worker` and
+  `concurrency_pool_tracker` shrink and grow back with every burst, and each
+  time vacuum tried to give the empty pages back, which needs an exclusive
+  lock on a table every cycle uses. Throughput fell to 30–70% for up to 15
+  seconds at a time. async 4.0 turns `vacuum_truncate` off on the three
+  tables.
 * **Docker's 64 MB `/dev/shm`.** Parallel queries under load failed with
   `could not resize shared memory segment ... No space left on device`. Give
   the container more (`shm_size: 1g`).
@@ -1010,8 +1017,9 @@ plans until the table is analyzed again: in one run dispatch took about
 12,000 tasks/s.
 
 Light maintenance re-analyzes it, running `VACUUM ANALYZE async.task_running`
-every `light_maintenance_sleep` while there is work. The default is now 5
-seconds (it was 1 minute; existing installs keep their configured value):
+every `light_maintenance_sleep` while there is work. The default was 1 minute
+before 2.0, then 5 seconds, and is 2 seconds since 4.0 (existing installs keep
+their configured value). Measured with 5 seconds:
 
 | `light_maintenance_sleep`, 100,000 `SELECT 0` | Aggregate tasks/s | Slow start |
 |---|---|---|
@@ -1023,6 +1031,50 @@ Peak per-second rates were the same in all three (about 10,000–12,000), and
 the steady rates in the results above leave these seconds out. In the
 100,000 task runs above, 1–6 seconds per run were slow this way. When
 benchmarking, run `ANALYZE async.task_running` after pushing a large batch.
+
+### A million tasks (async 3.2)
+
+Measured on 2026-12-02 on the same laptop and Docker setup (PostgreSQL 19, 8
+CPUs, 8 GB, `shared_buffers` 128 MB, `synchronous_commit` off), with
+`demo.stress_async_select` pushing 1,000,000 `SELECT 0` tasks in one call, 100
+workers, runs back to back with no manual vacuum in between (each run starts
+with what the previous one left). These are **close to ideal conditions**:
+the tasks do no work and run on the orchestrator's own server, so nearly all
+the time is async's. Rates count only the `SELECT 0` tasks, as above.
+
+| Target pool (`DEMO_WIDE`) | Steady | Peak second | Aggregate | Push |
+|---|---|---|---|---|
+| 32 slots (configured), 3 runs | 10,800–11,400 tasks/s | 12,200–12,400 | 8,900–10,000 | 87,000–92,000 tasks/s |
+| 90 slots (`async.set_pool_limit`), 3 runs | 10,700–12,100 | 13,100–13,200 | 9,100–9,900 | 84,000–88,000 |
+| 100 slots, every worker, 1 run | 11,000 | 13,200 | 8,700 | |
+
+* **Leave workers to spare.** With the pool as large as `workers`, almost
+  every worker stayed connected to the pool's target, and each task for
+  another target (light maintenance's VACUUMs, the [task counts](#task-counts),
+  flow's own nodes) took one over and reconnected it: about 40 reconnects in
+  3 minutes, 8% off the steady rate and 12% off the aggregate. At 90 slots
+  there was one reconnect in three runs.
+* **Async 3.2's per-cycle accumulators** (see the version table) account for
+  most of the gain over the 100,000 task runs above: on a 100 worker scratch
+  server, 30% more tasks per second than 3.1.
+* **Throughput dips when vacuum truncates the busy tables** (see
+  [Things that slowed it down](#things-that-slowed-it-down)); with truncation
+  off, what remains are dips to 70–85% for a second or so while a
+  `VACUUM ANALYZE` of `task_running` runs.
+* **Light maintenance every 2 seconds** did 8–9% better than every 5 (steady
+  9,600 against 8,900 tasks/s, aggregate 8,400 against 7,700, in a later set
+  of runs with more history): a vacuum costs about the same however much it
+  has to remove (about 300 ms here, mostly reading the table and its
+  indexes), so smaller, more frequent ones keep the tables smaller. Every
+  second did no better than every 2.
+* **A snapshot held open elsewhere** (one `SELECT pg_sleep()` in the same
+  database for the whole run) brought 200,000 tasks down from about 3,100
+  tasks/s in the first 10 seconds to 176 in the last, 335 tasks/s overall:
+  vacuum can't remove dead rows while a snapshot older than them is held, and
+  the small, constantly updated `worker` and `concurrency_pool_tracker` tables
+  suffer most. How often light maintenance runs makes no difference then (the
+  vacuums have nothing they're allowed to remove). `v_server_info` shows the
+  oldest snapshot (`oldest_snapshot_age`) so the cause can be found.
 
 ### Compared with other PostgreSQL-backed queues
 

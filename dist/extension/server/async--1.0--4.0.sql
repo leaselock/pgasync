@@ -133,6 +133,63 @@ BEGIN
   END IF;
 END;
 $upgrade$;
+
+/* ---- upgrade/4.0.sql ---- */
+/* async 4.0
+ *   - vacuum_truncate off on async.task_running, async.worker and
+ *     async.concurrency_pool_tracker: vacuum's truncation of these hot
+ *     tables took exclusive locks the orchestrator waited on
+ *   - async.control.light_maintenance_sleep defaults to 2 seconds (was 5);
+ *     the configured value isn't changed
+ *   - the client part has no schema changes; it moves to 4.0 with the
+ *     server (they share one version)
+ *
+ * Skips itself on a fresh install (the scripts create the latest schema) and
+ * on installs already at 4.0 or later.  Plain DDL/DML only: this runs before
+ * async.sql, so library functions may be old versions.
+ */
+DO
+$upgrade$
+BEGIN
+  IF to_regclass('async.client_control') IS NULL
+  THEN
+    RETURN;  /* fresh install */
+  END IF;
+
+  IF COALESCE((SELECT split_part(version, '.', 1)::INT FROM async.client_control), 1) < 4
+  THEN
+    RAISE NOTICE 'async: upgrading client to 4.0';
+    UPDATE async.client_control SET version = '4.0';
+  END IF;
+
+  /* server installs only.  Two IFs: plpgsql prepares a whole expression, so
+   * "AND (SELECT ... FROM async.control)" fails on a client install
+   */
+  IF to_regclass('async.control') IS NULL
+  THEN
+    RETURN;
+  END IF;
+
+  IF COALESCE((SELECT split_part(version, '.', 1)::INT FROM async.control), 1) < 4
+  THEN
+    RAISE NOTICE 'async: upgrading server to 4.0';
+
+    /* each takes an exclusive lock on a hot table: run the upgrade with the
+     * orchestrator stopped */
+    ALTER TABLE async.task_running SET (vacuum_truncate = off);
+    ALTER TABLE async.worker SET (vacuum_truncate = off);
+    ALTER TABLE async.concurrency_pool_tracker SET (vacuum_truncate = off);
+
+    /* the column default only: the configured value is local configuration
+     * and is left as it is
+     */
+    ALTER TABLE async.control
+      ALTER COLUMN light_maintenance_sleep SET DEFAULT '2 seconds'::INTERVAL;
+
+    UPDATE async.control SET version = '4.0';
+  END IF;
+END;
+$upgrade$;
 /* Refuses to load over an existing install that still needs its upgrade
  * file: async_upgrade.sql must be loaded before async.sql (see "Upgrading" in
  * README.md).  _major is this file's major version; keep it equal to the
@@ -141,7 +198,7 @@ $upgrade$;
 DO
 $version_check$
 DECLARE
-  _major INT := 3;
+  _major INT := 4;
   _installed TEXT;
 BEGIN
   IF to_regclass('async.client_control') IS NULL
@@ -778,7 +835,7 @@ $code$;
  * upgrade/<major>.0.sql, loaded through async_upgrade.sql before this file
  * (see "Upgrading" in README.md).
  */
-UPDATE async.client_control SET version = '3.2';
+UPDATE async.client_control SET version = '4.0';
 /* Standard routines and structures for asynchronous processing.   Intended
  * to be standalone module.  More or less a glorified wrapper to dblink(), 
  * but facilitates background query processing to arbitrary targets.
@@ -793,7 +850,7 @@ UPDATE async.client_control SET version = '3.2';
 DO
 $version_check$
 DECLARE
-  _major INT := 3;
+  _major INT := 4;
   _installed TEXT;
 BEGIN
   IF to_regclass('async.control') IS NULL
@@ -849,7 +906,7 @@ CREATE TABLE async.control
   pid INT, /* pid of main background process */
   busy_sleep FLOAT8 DEFAULT 0.0001,
 
-  light_maintenance_sleep INTERVAL DEFAULT '5 seconds'::INTERVAL,
+  light_maintenance_sleep INTERVAL DEFAULT '2 seconds'::INTERVAL,
   last_light_maintenance TIMESTAMPTZ,
 
   default_concurrency_pool_workers INT DEFAULT 4,
@@ -956,7 +1013,13 @@ $$
 $$ LANGUAGE SQL IMMUTABLE;
 
 
-CREATE TABLE async.task_running PARTITION OF async.task FOR VALUES IN (NULL);
+/* vacuum_truncate off on the orchestrator's hot tables: they shrink and
+ * grow back with every burst, and vacuum's truncation needs an exclusive
+ * lock on a table every orchestrator cycle uses, which stalled processing
+ * for seconds at a time (async 4.0).
+ */
+CREATE TABLE async.task_running PARTITION OF async.task FOR VALUES IN (NULL)
+  WITH (vacuum_truncate = off);
 CREATE UNIQUE INDEX ON async.task_running(task_id);
 
 CREATE TABLE async.task_complete PARTITION OF async.task DEFAULT;
@@ -997,7 +1060,7 @@ CREATE UNLOGGED TABLE async.worker
   target TEXT REFERENCES async.target,
   task_id INT,
   running_since TIMESTAMPTZ
-);
+) WITH (vacuum_truncate = off);
 
 /* initialized from configuration */
 CREATE TABLE async.concurrency_pool
@@ -1011,7 +1074,7 @@ CREATE UNLOGGED TABLE async.concurrency_pool_tracker
   concurrency_pool TEXT PRIMARY KEY,
   workers INT,
   max_workers INT DEFAULT 8
-);
+) WITH (vacuum_truncate = off);
 
 CREATE INDEX ON async.concurrency_pool_tracker(
   concurrency_pool, workers, max_workers)
@@ -3346,7 +3409,7 @@ DECLARE
   _did_stuff BOOL DEFAULT FALSE;
 
   _back_off INTERVAL DEFAULT '30 seconds';
-  _stats_output_frequency INTERVAL DEFAULT '1 second';
+  _stats_output_frequency INTERVAL DEFAULT '.1 second';
   _print_stats BOOL DEFAULT false;
   _print_stats_period FLOAT8;
 BEGIN
@@ -3641,7 +3704,7 @@ $code$;
 /* the installed server version: keep this the last statement in the file,
  * and keep it equal to the one at the end of async.sql
  */
-UPDATE async.control SET version = '3.2';
+UPDATE async.control SET version = '4.0';
 
 DO
 $code$
@@ -3813,7 +3876,8 @@ CREATE OR REPLACE VIEW async.v_server_info AS
     async.interval_pretty(since_commit_time) AS since_commit_time,
     w.*,
     p.*,
-    r.*
+    r.*,
+    x.*
   FROM
   (
     SELECT 
@@ -3891,53 +3955,112 @@ CREATE OR REPLACE VIEW async.v_server_info AS
   ) p ON true
   LEFT JOIN
   (
-    WITH running AS
+    /* Counted without reading all of task_running: with a large backlog
+     * every status read was a full scan (async 4.0).  Pending tasks come
+     * from the index async fetches them with, up to 100001 ("100,000+");
+     * started tasks (running or yielded) are few, and read once.
+     */
+    WITH started AS MATERIALIZED
     (
-      SELECT * 
-      FROM async.task
-      WHERE 
-        processed IS NULL
-        AND concurrency_pool IS NOT NULL      
+      SELECT t.task_id, t.query, t.consumed, t.yielded
+      FROM async.task_running t
+      WHERE
+        (t.consumed IS NOT NULL OR t.yielded IS NOT NULL)
+        AND t.concurrency_pool IS NOT NULL
     )
     SELECT
-      a.*,
+      q.pending_tasks + s.yielded_tasks + s.running_tasks AS unfinished_tasks,
+      q.pending_tasks,
+      s.yielded_tasks,
+      s.running_tasks,
+      (
+        SELECT async.interval_pretty(now() - t.entered)
+        FROM async.task_running t
+        WHERE
+          async.task_execution_state(t) = 'READY'
+          AND t.concurrency_pool IS NOT NULL
+        ORDER BY t.task_id
+        LIMIT 1
+      ) AS longest_pending_task_duration,
       r.task_id AS longest_running_task_id,
       r.query AS longest_running_task_query,
-      longest_running_task_duration
+      r.longest_running_task_duration
     FROM
     (
-      SELECT 
-        COALESCE(COUNT(*), 0) AS unfinished_tasks,
-        COALESCE(COUNT(*) FILTER (
-          WHERE 
-            r.consumed IS NULL
-            AND r.yielded IS NULL), 0) AS pending_tasks,
-        COALESCE(COUNT(*) FILTER (
-          WHERE r.yielded IS NOT NULL), 0) AS yielded_tasks,
-        COALESCE(COUNT(*) FILTER (
-          WHERE r.consumed IS NOT NULL AND r.yielded IS NULL), 0)
-          AS running_tasks,
-        async.interval_pretty(max(now() - r.entered) FILTER(
-          WHERE 
-            r.consumed IS NULL
-            AND r.yielded IS NULL))
-          AS longest_pending_task_duration      
-      FROM running r
-    ) a
+      SELECT count(*) AS pending_tasks
+      FROM
+      (
+        SELECT 1
+        FROM async.task_running t
+        WHERE
+          async.task_execution_state(t) = 'READY'
+          AND COALESCE(t.source, '') != 'async.finish'
+          AND t.concurrency_pool IS NOT NULL
+        LIMIT 100001
+      ) x
+    ) q
+    CROSS JOIN
+    (
+      SELECT
+        count(*) FILTER (WHERE yielded IS NOT NULL) AS yielded_tasks,
+        count(*) FILTER (WHERE yielded IS NULL) AS running_tasks
+      FROM started
+    ) s
     LEFT JOIN
     (
-      SELECT 
-        r.*,
-        async.interval_pretty(now() - r.consumed) 
+      SELECT
+        st.task_id,
+        st.query,
+        async.interval_pretty(now() - st.consumed)
           AS longest_running_task_duration
-      FROM running r
-      WHERE 
-        consumed IS NOT NULL
-        AND yielded IS NULL
-      ORDER BY consumed
+      FROM started st
+      WHERE st.consumed IS NOT NULL AND st.yielded IS NULL
+      ORDER BY st.consumed
       LIMIT 1
     ) r ON true
-  ) r ON true;
+  ) r ON true
+  LEFT JOIN
+  (
+    /* The oldest snapshot in this database: while a transaction (or one
+     * long statement) holds it, vacuum can't remove the dead rows the
+     * orchestrator leaves, and every cycle slows down, worst on its small,
+     * busy tables.  A session, or a prepared transaction, which holds
+     * vacuum back the same way.  The reader's own query isn't counted.
+     */
+    SELECT
+      o.kind AS oldest_snapshot_kind,
+      now() - o.since AS oldest_snapshot_age,
+      o.pid AS oldest_snapshot_pid,
+      o.who AS oldest_snapshot_user,
+      o.what AS oldest_snapshot_query
+    FROM
+    (
+      SELECT
+        'session'::TEXT AS kind,
+        a.xact_start AS since,
+        a.pid,
+        a.usename::TEXT AS who,
+        left(a.query, 200) AS what,
+        age(a.backend_xmin) AS xid_age
+      FROM pg_stat_activity a
+      WHERE
+        a.datname = current_database()
+        AND a.backend_xmin IS NOT NULL
+        AND a.pid != pg_backend_pid()
+      UNION ALL
+      SELECT
+        'prepared transaction',
+        pt.prepared,
+        NULL,
+        pt.owner::TEXT,
+        pt.gid,
+        age(pt.transaction)
+      FROM pg_prepared_xacts pt
+      WHERE pt.database = current_database()
+    ) o
+    ORDER BY o.xid_age DESC
+    LIMIT 1
+  ) x ON true;
 
 CREATE OR REPLACE FUNCTION async.tail_once(
   _server_log_id BIGINT DEFAULT NULL,
