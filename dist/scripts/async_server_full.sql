@@ -778,7 +778,7 @@ $code$;
  * upgrade/<major>.0.sql, loaded through async_upgrade.sql before this file
  * (see "Upgrading" in README.md).
  */
-UPDATE async.client_control SET version = '3.1';
+UPDATE async.client_control SET version = '3.2';
 /* Standard routines and structures for asynchronous processing.   Intended
  * to be standalone module.  More or less a glorified wrapper to dblink(), 
  * but facilitates background query processing to arbitrary targets.
@@ -1702,7 +1702,10 @@ DECLARE
   _max_retry_count INT DEFAULT 5;
   _retry_counter INT DEFAULT 1;
 
-  _tasks_ran JSONB DEFAULT '[]'::JSONB;
+  /* an array of jsonb, not a jsonb array: PL/pgSQL appends to an array in
+   * place, where each jsonb || copies everything appended so far (quadratic
+   * in the tasks started per cycle) */
+  _tasks_ran JSONB[] DEFAULT '{}';
   _test_connection BOOL DEFAULT false;
 
   _first BOOL DEFAULT true;
@@ -1854,7 +1857,7 @@ BEGIN
         j->>'pool' AS concurrency_pool,
         (j->>'timeout')::INTERVAL AS default_timeout,
         timing
-      FROM jsonb_array_elements(_tasks_ran) j
+      FROM unnest(_tasks_ran) j
       CROSS JOIN (SELECT clock_timestamp() AS timing) 
     ),
     upd_worker AS
@@ -2116,7 +2119,8 @@ DECLARE
   _reaping BOOL;
   _first BOOL DEFAULT TRUE;
 
-  _reaping_status JSONB DEFAULT '[]'::JSONB;
+  /* jsonb[], not a jsonb array, for linear appends (see run_tasks()) */
+  _reaping_status JSONB[] DEFAULT '{}';
 BEGIN 
   /* only the orchestration process is allowed to finish tasks */
   PERFORM async.check_orchestrator('finish()');
@@ -2274,18 +2278,32 @@ BEGIN
 
   _timer := async.timer('fi3', _timer);
 
-  /* mark task complete! */
+  /* mark task complete, and manage the concurrency pool count, in one
+   * statement.
+   *
+   * A task holding a pool slot (tracked) releases it when it finishes; when
+   * it yields, unless it keeps its slot while yielded (track_yielded); and
+   * when it goes back in the queue (deferred, paused), taking a new slot
+   * when it runs again.  Tasks that release their slot without finishing
+   * stay in task_running and are untracked here.
+   *
+   * Whether a task held a slot is its tracked flag before this update.
+   * RETURNING gives the new row, so it's read in the same statement from
+   * task_running (o), which sees the row as it was; only the orchestrator
+   * changes tracked, so the read needs no lock.  Once PostgreSQL 18 is the
+   * minimum, RETURNING old.tracked replaces o.
+   */
   WITH data AS
   (
     UPDATE async.task t SET
-      processed = CASE 
-        WHEN 
-          q.status NOT IN ('YIELDED', 'PAUSED', 'DEFERRED') 
+      processed = CASE
+        WHEN
+          q.status NOT IN ('YIELDED', 'PAUSED', 'DEFERRED')
           AND NOT (q.status = 'FINISHED' AND yield_upon_finish IS TRUE) THEN _finish_time
       END,
-      yielded = CASE 
+      yielded = CASE
         WHEN q.status = 'YIELDED' OR (q.status = 'FINISHED' AND yield_upon_finish)
-        THEN _finish_time 
+        THEN _finish_time
       END,
       failed = q.status IN ('FAILED', 'CANCELED', 'TIMED_OUT'),
       processing_error = NULLIF(error_message, 'OK'),
@@ -2295,50 +2313,60 @@ BEGIN
         q.status = 'PAUSED' OR (q.status = 'FINISHED' AND yield_upon_finish)
         THEN NULL ELSE q.status END,
       eligible_when = CASE WHEN q.status = 'DEFERRED' THEN now() + _duration END,
+      /* untracked when it releases its slot but stays in task_running: back
+       * in the queue, or yielding without keeping its slot.  (SET reads the
+       * old row: yield_upon_finish is cleared below.)
+       */
+      tracked = CASE
+        WHEN q.status IN ('PAUSED', 'DEFERRED')
+          OR (
+            (q.status = 'YIELDED' OR (q.status = 'FINISHED' AND yield_upon_finish))
+            AND NOT COALESCE(track_yielded, false))
+        THEN false
+        ELSE tracked
+      END,
       yield_upon_finish = NULL
     FROM
     (
-      SELECT 
+      SELECT
         task_id,
+        o.tracked AS was_tracked,
         COALESCE(reap.status, _status) AS status,
         COALESCE(reap.error_message, _error_message) AS error_message
       FROM unnest(_task_ids) task_id
-      LEFT JOIN 
+      JOIN async.task_running o USING (task_id)
+      LEFT JOIN
       (
         SELECT
           (j->>'task_id')::BIGINT AS task_id,
           (j->>'status')::async.finish_status_t AS status,
           (j->>'error_message') AS error_message
-        FROM jsonb_array_elements(_reaping_status) j 
+        FROM unnest(_reaping_status) j
       ) reap USING(task_id)
     ) q
-    WHERE 
+    WHERE
       t.task_id = q.task_id
       AND processed IS NULL
-    RETURNING *
+    RETURNING t.*, q.was_tracked
   )
-  /* manage concurrency pool thread count. If finished, it will bet set false,
-   * reducing the tracker.
-   *
-   * Yielded task will reduce tracker if configured to do so.  Deferred and
-   * paused tasks go back in the queue (consumed is reset): they release
-   * their slot, and take a new one when they run again.  A paused task once
-   * kept its slot and stayed tracked, so each rerun took another, and after
-   * an orchestrator restart (which counts from zero) finishing it released
-   * one that was never counted: the pool went negative.
+  /* finished, yielded without keeping the slot, or back in the queue: the
+   * slot is released.  A paused task once kept it and stayed tracked, so
+   * each rerun took another, and after an orchestrator restart (which
+   * counts from zero) finishing it released one that was never counted:
+   * the pool went negative.
    */
-  UPDATE async.concurrency_pool_tracker p SET 
+  UPDATE async.concurrency_pool_tracker p SET
     workers = workers - newly_finished
-  FROM 
+  FROM
   (
-    SELECT 
-      concurrency_pool, 
+    SELECT
+      concurrency_pool,
       count(*) AS newly_finished
     FROM data
-    WHERE 
-      tracked
+    WHERE
+      was_tracked
       AND (
-        processed IS NOT NULL 
+        processed IS NOT NULL
         OR (
           yielded IS NOT NULL
           AND NOT COALESCE(track_yielded, false)
@@ -2350,25 +2378,6 @@ BEGIN
   WHERE p.concurrency_pool = q.concurrency_pool;
 
   _timer := async.timer('fi4', _timer);
-  /* untrack deferred, paused and yielded tasks set not to be tacked.  It's tricky
-   * to do this without UPDATE RETURNING old/new, in the same statement that 
-   * does the main update in a way that allows for updating the concurrency 
-   * tracker, so we have to do it here.
-   */
-  UPDATE async.task_running t SET tracked = false
-  WHERE 
-    task_id = ANY(_task_ids)
-    AND 
-    (
-      (
-        yielded IS NOT NULL
-        AND NOT COALESCE(track_yielded, false)
-      )
-      OR consumed IS NULL  /* deferred or paused */
-    );
-
-
-  _timer := async.timer('fi5', _timer);
 
 END;
 $$ LANGUAGE PLPGSQL;
@@ -3632,7 +3641,7 @@ $code$;
 /* the installed server version: keep this the last statement in the file,
  * and keep it equal to the one at the end of async.sql
  */
-UPDATE async.control SET version = '3.1';
+UPDATE async.control SET version = '3.2';
 
 DO
 $code$
@@ -3819,7 +3828,7 @@ CREATE OR REPLACE VIEW async.v_server_info AS
           / 1000000.0)) AS loop_time,
       async.timing_sum(l2.timing,
         CASE WHEN l2.timing ? 'reap' THEN array['reap']
-          ELSE array['tmo', 'cnl', 'rp', 'fit', 'fi2', 'fi3', 'fi4', 'fi5'] END)
+          ELSE array['tmo', 'cnl', 'rp', 'fit', 'fi2', 'fi3', 'fi4'] END)
         AS reap_time,
       async.timing_sum(l2.timing,
         CASE WHEN l2.timing ? 'internal' THEN array['internal']

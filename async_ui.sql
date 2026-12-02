@@ -184,7 +184,7 @@ CREATE OR REPLACE VIEW async.v_server_info AS
           / 1000000.0)) AS loop_time,
       async.timing_sum(l2.timing,
         CASE WHEN l2.timing ? 'reap' THEN array['reap']
-          ELSE array['tmo', 'cnl', 'rp', 'fit', 'fi2', 'fi3', 'fi4', 'fi5'] END)
+          ELSE array['tmo', 'cnl', 'rp', 'fit', 'fi2', 'fi3', 'fi4'] END)
         AS reap_time,
       async.timing_sum(l2.timing,
         CASE WHEN l2.timing ? 'internal' THEN array['internal']

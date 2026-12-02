@@ -1,4 +1,4 @@
 comment = 'Async server library'
-default_version = '3.1'
+default_version = '3.2'
 module_pathname = '$libdir/async'
 relocatable = true

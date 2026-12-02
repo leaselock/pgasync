@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # versions an extension may be updated from: add each version when released
-RELEASED="1.0 2.0 3.0"
+RELEASED="1.0 2.0 3.0 3.1"
 
 version=$(sed -n "s/^UPDATE async.client_control SET version = '\(.*\)';$/\1/p" ../async.sql)
 server_version=$(sed -n "s/^UPDATE async.control SET version = '\(.*\)';$/\1/p" ../async_server.sql)
