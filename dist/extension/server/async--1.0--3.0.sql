@@ -64,6 +64,75 @@ BEGIN
   END IF;
 END;
 $upgrade$;
+
+/* ---- upgrade/3.0.sql ---- */
+/* async 3.0
+ *   - finished / failed task counts per minute: async.task_minute and
+ *     async.task_count_state, maintained by the orchestrator (see
+ *     async.count_tasks())
+ *   - the client part has no schema changes; it moves to 3.0 with the
+ *     server (they share one version)
+ *
+ * Skips itself on a fresh install (the scripts create the latest schema) and
+ * on installs already at 3.0 or later.  Plain DDL/DML only: this runs before
+ * async.sql, so library functions may be old versions.
+ */
+DO
+$upgrade$
+BEGIN
+  IF to_regclass('async.client_control') IS NULL
+  THEN
+    RETURN;  /* fresh install */
+  END IF;
+
+  IF COALESCE((SELECT split_part(version, '.', 1)::INT FROM async.client_control), 1) < 3
+  THEN
+    RAISE NOTICE 'async: upgrading client to 3.0';
+    UPDATE async.client_control SET version = '3.0';
+  END IF;
+
+  /* server installs only.  Two IFs: plpgsql prepares a whole expression, so
+   * "AND (SELECT ... FROM async.control)" fails on a client install
+   */
+  IF to_regclass('async.control') IS NULL
+  THEN
+    RETURN;
+  END IF;
+
+  IF COALESCE((SELECT split_part(version, '.', 1)::INT FROM async.control), 1) < 3
+  THEN
+    RAISE NOTICE 'async: upgrading server to 3.0';
+
+    /* finished / failed task counts per minute; see async.count_tasks() */
+    CREATE TABLE async.task_minute
+    (
+      minute TIMESTAMPTZ PRIMARY KEY,
+      finished BIGINT NOT NULL DEFAULT 0,
+      failed BIGINT NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE async.task_count_state
+    (
+      only_row BOOL PRIMARY KEY DEFAULT true CHECK (only_row),
+      hi BIGINT NOT NULL,           /* tasks below are counted */
+      last_run TIMESTAMPTZ,
+      behind BOOL NOT NULL DEFAULT false,
+      safe_seq BIGINT,              /* ids up to here are safe to count */
+      sample_seq BIGINT,            /* the sample waiting to become safe */
+      sample_xid XID8,
+      sample_at TIMESTAMPTZ,
+      queued_id BIGINT              /* the last counting task queued */
+    );
+
+    /* counting starts at the newest task, not the history */
+    INSERT INTO async.task_count_state(hi)
+    SELECT last_value + CASE WHEN is_called THEN 1 ELSE 0 END
+    FROM async.task_task_id_seq;
+
+    UPDATE async.control SET version = '3.0';
+  END IF;
+END;
+$upgrade$;
 /* Refuses to load over an existing install that still needs its upgrade
  * file: async_upgrade.sql must be loaded before async.sql (see "Upgrading" in
  * README.md).  _major is this file's major version; keep it equal to the
@@ -72,7 +141,7 @@ $upgrade$;
 DO
 $version_check$
 DECLARE
-  _major INT := 2;
+  _major INT := 3;
   _installed TEXT;
 BEGIN
   IF to_regclass('async.client_control') IS NULL
@@ -709,7 +778,7 @@ $code$;
  * upgrade/<major>.0.sql, loaded through async_upgrade.sql before this file
  * (see "Upgrading" in README.md).
  */
-UPDATE async.client_control SET version = '2.0';
+UPDATE async.client_control SET version = '3.0';
 /* Standard routines and structures for asynchronous processing.   Intended
  * to be standalone module.  More or less a glorified wrapper to dblink(), 
  * but facilitates background query processing to arbitrary targets.
@@ -724,7 +793,7 @@ UPDATE async.client_control SET version = '2.0';
 DO
 $version_check$
 DECLARE
-  _major INT := 2;
+  _major INT := 3;
   _installed TEXT;
 BEGIN
   IF to_regclass('async.control') IS NULL
@@ -968,6 +1037,29 @@ CREATE UNLOGGED TABLE async.request_latch
 
 /* for deletions */
 CREATE INDEX ON async.request_latch((1)) WHERE ready IS NOT NULL;
+
+/* finished / failed task counts per minute; see async.count_tasks() */
+CREATE TABLE async.task_minute
+(
+  minute TIMESTAMPTZ PRIMARY KEY,
+  finished BIGINT NOT NULL DEFAULT 0,
+  failed BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE async.task_count_state
+(
+  only_row BOOL PRIMARY KEY DEFAULT true CHECK (only_row),
+  hi BIGINT NOT NULL,           /* tasks below are counted */
+  last_run TIMESTAMPTZ,
+  behind BOOL NOT NULL DEFAULT false,
+  safe_seq BIGINT,              /* ids up to here are safe to count */
+  sample_seq BIGINT,            /* the sample waiting to become safe */
+  sample_xid XID8,
+  sample_at TIMESTAMPTZ,
+  queued_id BIGINT              /* the last counting task queued */
+);
+
+INSERT INTO async.task_count_state(hi) VALUES (1);
 
 
 CREATE TYPE async.routine_type_t AS ENUM
@@ -2401,6 +2493,279 @@ $$ LANGUAGE PLPGSQL;
 
 
 
+/* ------------------------------------------------------------------------
+ * task counts per minute (async.task_minute)
+ *
+ * Finished and failed tasks per minute, for monitoring (the pgflow console's
+ * dashboard and throughput chart).  Counting them from async.task_complete
+ * on every refresh would read the whole history, so each finished task is
+ * counted once into async.task_minute and readers add only the live tail
+ * (async.minute_counts()).  Housekeeping, tasks at priority -99 (the
+ * maintenance VACUUMs, the counting task itself), isn't counted.
+ *
+ * Task ids (async.task_task_id_seq, cache 1) are handed out in time order,
+ * so a single watermark is enough:
+ *
+ *   hi    every task with task_id < hi has finished (or is gone) and is
+ *         counted.  Each run counts the finished tasks from hi up to the
+ *         first unfinished one and moves hi there; it writes nothing but the
+ *         counts and hi.  A long running (or long queued) task holds hi
+ *         back, and with it the counting of the tasks after it: they are
+ *         counted, in the minute they finished, once it is done.  hi is
+ *         never more than a day behind; older history is skipped.
+ *   live  readers count finished tasks with task_id >= hi on the fly, but
+ *         from no more than an hour before the period they show, so a held
+ *         back hi costs them at most that.
+ *
+ * hi only moves over ids whose inserting transactions are over.  The state
+ * row keeps one sample (sequence value, xid horizon, time).  Once the
+ * current snapshot's xmin has passed its horizon (every transaction that
+ * could have taken those ids has ended) and it is a second old (an id can be
+ * taken just before its transaction gets an xid), ids up to it are safe to
+ * count and a new sample is taken.  So a transaction that pushes tasks and
+ * commits minutes later is never skipped.
+ *
+ * The orchestrator queues the counting as a task on SELF, at most one at a
+ * time, from the cycle that logs its statistics (about once a second):
+ * async.queue_count_tasks().  When it starts, hi skips to the newest task;
+ * history from while it was down isn't counted.  Counts are kept 7 days
+ * (heavy maintenance).
+ * ---------------------------------------------------------------------- */
+
+/* The first task_id entered at or after _since (or the next id to be used,
+ * if none).  task_id rises with time, so this searches the task_id index:
+ * stepping back from the newest id in growing strides until it passes
+ * _since, then bisecting.  It only reads recent ids, never the low end of a
+ * long, regularly purged history, and takes a few dozen index lookups where
+ * filtering on "entered" (which has no index) would read every task.
+ */
+CREATE OR REPLACE FUNCTION async.first_task_since(_since TIMESTAMPTZ)
+  RETURNS BIGINT AS
+$$
+DECLARE
+  _top BIGINT;
+  _hi BIGINT;     /* known: the first task at or above it is >= _since */
+  _lo BIGINT;     /* known: tasks at or below it are < _since */
+  _stride BIGINT := 1;
+  _mid BIGINT;
+  _entered TIMESTAMPTZ;
+  _probe_id BIGINT;
+BEGIN
+  SELECT CASE WHEN is_called THEN last_value ELSE last_value - 1 END INTO _top
+  FROM async.task_task_id_seq;
+
+  _hi := _top + 1;
+  LOOP
+    _mid := _hi - _stride;
+    IF _mid < 1
+    THEN
+      _lo := 0;
+      EXIT;
+    END IF;
+
+    SELECT task_id, entered INTO _probe_id, _entered
+    FROM async.task WHERE task_id >= _mid ORDER BY task_id LIMIT 1;
+
+    IF _probe_id IS NULL OR _entered >= _since
+    THEN
+      _hi := _mid;
+      _stride := _stride * 2;
+    ELSE
+      _lo := _probe_id;
+      EXIT;
+    END IF;
+  END LOOP;
+
+  WHILE _hi - _lo > 1
+  LOOP
+    _mid := _lo + (_hi - _lo) / 2;
+    SELECT task_id, entered INTO _probe_id, _entered
+    FROM async.task WHERE task_id >= _mid AND task_id < _hi ORDER BY task_id LIMIT 1;
+
+    IF _probe_id IS NULL OR _entered >= _since
+    THEN
+      _hi := _mid;
+    ELSE
+      _lo := _probe_id;
+    END IF;
+  END LOOP;
+
+  RETURN _hi;
+END;
+$$ LANGUAGE PLPGSQL STABLE;
+
+/* Count finished tasks up to the first unfinished one (see above).  Runs as
+ * a task on SELF, queued by async.queue_count_tasks(), or by hand.  One at a
+ * time: a second one finding the state row locked just returns.
+ */
+CREATE OR REPLACE PROCEDURE async.count_tasks() AS
+$$
+DECLARE
+  s async.task_count_state;
+  _chunk BIGINT := 50000;
+  _snap pg_snapshot := pg_current_snapshot();
+  _start BIGINT;
+  _new_hi BIGINT;
+BEGIN
+  SELECT * INTO s FROM async.task_count_state FOR UPDATE SKIP LOCKED;
+
+  IF NOT FOUND
+  THEN
+    RETURN;
+  END IF;
+
+  /* the sample became safe: count up to it, and take the next one */
+  IF s.sample_xid IS NOT NULL
+    AND s.sample_xid <= pg_snapshot_xmin(_snap)
+    AND s.sample_at < clock_timestamp() - '1 second'::INTERVAL
+  THEN
+    s.safe_seq := GREATEST(s.safe_seq, s.sample_seq);
+    s.sample_xid := NULL;
+  END IF;
+
+  IF s.sample_xid IS NULL
+  THEN
+    SELECT q.last_value, pg_snapshot_xmax(_snap), clock_timestamp()
+    INTO s.sample_seq, s.sample_xid, s.sample_at
+    FROM async.task_task_id_seq q;
+  END IF;
+
+  IF s.safe_seq IS NOT NULL
+  THEN
+    /* never more than a day of history (the orchestrator was paused, or a
+     * task ran for a day)
+     */
+    _start := GREATEST(s.hi, async.first_task_since(now() - '1 day'::INTERVAL));
+
+    /* skip gaps left by deleted history */
+    SELECT GREATEST(_start, COALESCE(min(task_id), _start)) INTO _start
+    FROM async.task WHERE task_id >= _start;
+
+    _new_hi := LEAST(s.safe_seq + 1, _start + _chunk);
+
+    /* stop at the first unfinished task: everything below it is done.
+     * Housekeeping isn't counted, so isn't waited for: this task is one.
+     */
+    _new_hi := LEAST(_new_hi, COALESCE((
+      SELECT min(task_id)
+      FROM async.task_running
+      WHERE task_id >= _start AND task_id < _new_hi AND priority > -99), _new_hi));
+
+    IF _new_hi > _start
+    THEN
+      INSERT INTO async.task_minute AS m (minute, finished, failed)
+      SELECT
+        date_trunc('minute', t.processed),
+        count(*) FILTER (WHERE NOT t.failed),
+        count(*) FILTER (WHERE t.failed)
+      FROM async.task_complete t
+      WHERE t.task_id >= _start AND t.task_id < _new_hi AND t.priority > -99
+      GROUP BY 1
+      ON CONFLICT (minute) DO UPDATE SET
+        finished = m.finished + excluded.finished,
+        failed = m.failed + excluded.failed;
+    END IF;
+
+    s.behind := _new_hi >= _start + _chunk;
+    s.hi := GREATEST(s.hi, _new_hi);
+  END IF;
+
+  UPDATE async.task_count_state SET
+    hi = s.hi,
+    behind = s.behind,
+    last_run = clock_timestamp(),
+    safe_seq = s.safe_seq,
+    sample_seq = s.sample_seq,
+    sample_xid = s.sample_xid,
+    sample_at = s.sample_at;
+END;
+$$ LANGUAGE plpgsql;
+
+/* Queue async.count_tasks() on SELF when it's due, the way light maintenance
+ * queues its VACUUMs; called from the cycle that logs statistics.  Due
+ * means: 5 seconds since the last run (1 while catching up), the last one
+ * queued is done (never more than one in the queue), and a task other than
+ * housekeeping is waiting to be counted.  Housekeeping must never queue a
+ * count by itself: each count is work, which makes light maintenance push
+ * its VACUUMs, which would queue the next count, and the orchestrator would
+ * never go to sleep.
+ */
+CREATE OR REPLACE PROCEDURE async.queue_count_tasks() AS
+$$
+DECLARE
+  s async.task_count_state;
+BEGIN
+  SELECT * INTO s FROM async.task_count_state;
+
+  IF NOT FOUND
+    OR (s.last_run > clock_timestamp()
+      - CASE WHEN s.behind THEN '1 second' ELSE '5 seconds' END::INTERVAL)
+  THEN
+    RETURN;
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM async.task_running WHERE task_id = s.queued_id)
+  THEN
+    RETURN;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM async.task WHERE task_id >= s.hi AND priority > -99)
+  THEN
+    RETURN;
+  END IF;
+
+  UPDATE async.task_count_state SET
+    queued_id = async.push_task(
+      async.task('CALL async.count_tasks()', 'SELF', priority := -99),
+      _source := 'async.count_tasks');
+
+EXCEPTION WHEN OTHERS THEN
+  /* never take the orchestrator down over statistics */
+  PERFORM async.log('WARNING', 'async.queue_count_tasks: ' || SQLERRM);
+END;
+$$ LANGUAGE plpgsql;
+
+/* Finished / failed tasks per minute since _since, housekeeping excluded:
+ * the counted minutes plus the live tail.  Dynamic SQL so the planner sees
+ * the real watermark and walks the task_id index instead of guessing at a
+ * parameter.  The live tail starts where counting stopped, but never more
+ * than an hour before _since, so a held back watermark doesn't turn every
+ * read into a read of the history.
+ */
+CREATE OR REPLACE FUNCTION async.minute_counts(_since TIMESTAMPTZ)
+  RETURNS TABLE (minute TIMESTAMPTZ, finished BIGINT, failed BIGINT) AS
+$$
+DECLARE
+  _hi BIGINT := GREATEST(
+    COALESCE((SELECT hi FROM async.task_count_state), 0),
+    async.first_task_since(_since - '1 hour'::INTERVAL));
+BEGIN
+  RETURN QUERY EXECUTE format($q$
+    SELECT x.minute, sum(x.finished)::BIGINT, sum(x.failed)::BIGINT
+    FROM
+    (
+      SELECT m.minute, m.finished, m.failed
+      FROM async.task_minute m
+      WHERE m.minute >= $1
+      UNION ALL
+      SELECT
+        date_trunc('minute', t.processed),
+        count(*) FILTER (WHERE NOT t.failed),
+        count(*) FILTER (WHERE t.failed)
+      FROM async.task_complete t
+      WHERE t.task_id >= %s AND t.processed >= $1 AND t.priority > -99
+      GROUP BY 1
+    ) x
+    GROUP BY x.minute$q$, _hi)
+  USING _since;
+END;
+$$ LANGUAGE plpgsql STABLE
+/* the live tail is an index range read; parallel workers only add dynamic
+ * shared memory pressure (Docker's 64MB /dev/shm ran out under load) */
+SET max_parallel_workers_per_gather = 0;
+
+
 CREATE OR REPLACE PROCEDURE async.maintenance(
   _did_work BOOL) AS
 $$
@@ -2425,6 +2790,8 @@ BEGIN
 
     DELETE FROM async.task WHERE processed <= clock_timestamp() 
       - g.task_keep_duration;
+
+    DELETE FROM async.task_minute WHERE minute < now() - '7 days'::INTERVAL;
 
     PERFORM async.log(format(
       'Performed heavy maintenance in %s seconds',
@@ -2666,6 +3033,7 @@ DECLARE
   _message TEXT;
 
 BEGIN
+  /* about once a second: update various tracked statistics */
   IF _print_stats
   THEN
     _timer := async.timer();
@@ -2681,6 +3049,9 @@ BEGIN
 
     CALL async.run_routines('LOOP');
     _timer := async.timer('rt', _timer);
+
+    CALL async.queue_count_tasks();
+    _timer := async.timer('cnt', _timer);
 
     SELECT INTO _tasks_run last_value - CASE WHEN is_called THEN 0 ELSE 1 END
     FROM task_counter;
@@ -2698,7 +3069,7 @@ BEGIN
     _did_internal :=  (async.run_internal()).did_stuff;
     _did_reap := (async.reap_tasks()).did_stuff;
     _did_run := (async.run_tasks()).did_stuff;
-    CALL async.run_routines('LOOP');  
+    CALL async.run_routines('LOOP');
   END IF;
 
   did_work := _did_internal OR _did_run OR _did_reap;
@@ -3113,6 +3484,17 @@ BEGIN
   SET LOCAL enable_seqscan TO DEFAULT;
   SET LOCAL enable_bitmapscan TO DEFAULT;
 
+  /* task counts start over from the newest task (see async.count_tasks()) */
+  UPDATE async.task_count_state SET
+    hi = GREATEST(hi, (
+      SELECT last_value + CASE WHEN is_called THEN 1 ELSE 0 END
+      FROM async.task_task_id_seq)),
+    behind = false,
+    safe_seq = NULL,
+    sample_seq = NULL,
+    sample_xid = NULL,
+    sample_at = NULL;
+
   /* run startup routines for user supplied cleanup */
   CALL async.run_routines('STARTUP');
 
@@ -3145,7 +3527,7 @@ $code$;
 /* the installed server version: keep this the last statement in the file,
  * and keep it equal to the one at the end of async.sql
  */
-UPDATE async.control SET version = '2.0';
+UPDATE async.control SET version = '3.0';
 
 DO
 $code$

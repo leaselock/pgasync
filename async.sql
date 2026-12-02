@@ -6,7 +6,7 @@
 DO
 $version_check$
 DECLARE
-  _major INT := 2;
+  _major INT := 3;
   _installed TEXT;
 BEGIN
   IF to_regclass('async.client_control') IS NULL
@@ -643,4 +643,4 @@ $code$;
  * upgrade/<major>.0.sql, loaded through async_upgrade.sql before this file
  * (see "Upgrading" in README.md).
  */
-UPDATE async.client_control SET version = '2.0';
+UPDATE async.client_control SET version = '3.0';

@@ -308,6 +308,7 @@ part) and `async.control.version` (server part).
 
 | Version | Changes |
 |---|---|
+| 3.0 | [task counts](#task-counts) per minute: `async.task_minute`, `async.task_count_state`, `async.count_tasks()`, `async.minute_counts()`, `async.first_task_since()`; the client part has no changes but moves to 3.0 with the server |
 | 2.0 | `get_tasks()` no longer waits inside the call; the old `get_tasks(TEXT, INT, INTERVAL)` and `get_tasks_internal(TEXT, INT, INTERVAL)` are dropped ([queue mode](#queue-mode-tasks-without-a-query)); `async.control.synchronous_commit` (NULL on upgraded installs, `off` on new ones); `light_maintenance_sleep` defaults to 5 seconds; version stamps and checks |
 | 1.0 | first release |
 
@@ -832,11 +833,47 @@ version fixes:
 | `async.server_log` | the orchestrator's log |
 | `CALL async.tail()` / `async.tail_once()` | follow the log from psql |
 
+| `async.minute_counts(since)` | finished and failed tasks per minute since `since` ([task counts](#task-counts)) |
+
 ```sql
 SELECT server_status, loop_time, running_workers, pending_tasks FROM async.v_server_info;
 SELECT task_id, target, processing_error FROM async.task WHERE failed AND processed > now() - interval '1 hour';
 CALL async.tail('error');   -- follow log lines containing 'error' (Ctrl-C to stop)
 ```
+
+### Task counts
+
+`async.minute_counts(since)` returns finished and failed tasks per minute,
+without reading the task history. The orchestrator counts each finished task
+once into `async.task_minute`, and the function adds only the live tail (tasks
+not counted yet), so it stays fast on a large history. The pgflow console's
+dashboard and throughput chart use it.
+
+```sql
+SELECT * FROM async.minute_counts(date_trunc('minute', now()) - interval '59 minutes');
+```
+
+* **Housekeeping isn't counted.** Tasks at priority -99 (the maintenance
+  VACUUMs, the counting task itself) are internal plumbing.
+* **Counting follows a watermark.** Task ids are handed out in time order, so
+  everything below the first unfinished task is done. Each count adds the
+  finished tasks up to that point (at most 50,000 ids) and moves the
+  watermark there; it writes nothing else. A long running or long queued task
+  holds the watermark back, and the tasks after it are counted, in the minute
+  they finished, once it's done. Meanwhile `minute_counts()` counts them on
+  the fly, reading the tail from no more than an hour before `since`. The
+  watermark only moves over ids whose transactions have ended, so tasks
+  pushed by a transaction that commits later aren't missed.
+* **It runs as a task.** About once a second, on the cycle that logs its
+  statistics, the orchestrator queues `CALL async.count_tasks()` on `SELF` at
+  priority -99 when one is due: 5 seconds since the last (1 while catching
+  up), none still queued, and a task other than housekeeping waiting to be
+  counted. An idle orchestrator queues none and goes to sleep.
+* **On startup** the watermark moves to the newest task: tasks from before
+  (including the ones cleaned up at startup) aren't counted.
+* **Counts are kept 7 days** (heavy maintenance).
+* **`async.first_task_since(ts)`** returns the first task id entered at or
+  after `ts`, from the `task_id` index (`entered` has no index).
 
 ## Web console
 
