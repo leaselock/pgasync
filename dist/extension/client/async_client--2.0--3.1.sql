@@ -778,4 +778,4 @@ $code$;
  * upgrade/<major>.0.sql, loaded through async_upgrade.sql before this file
  * (see "Upgrading" in README.md).
  */
-UPDATE async.client_control SET version = '3.0';
+UPDATE async.client_control SET version = '3.1';

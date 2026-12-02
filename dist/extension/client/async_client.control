@@ -1,4 +1,4 @@
 comment = 'Client library for async automation framework'
-default_version = '3.0'
+default_version = '3.1'
 module_pathname = '$libdir/async_client'
 relocatable = true

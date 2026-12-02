@@ -308,6 +308,7 @@ part) and `async.control.version` (server part).
 
 | Version | Changes |
 |---|---|
+| 3.1 | `async.set_pool_limit()` ([changing a pool's limit while the orchestrator runs](#changing-a-pools-limit-while-the-orchestrator-runs)); paused tasks (`async.finish(…, 'PAUSED')`) release their pool slot, as deferred ones do, instead of keeping it, which could leave a pool's count high, or negative after a restart; light maintenance logs a negative pool count as a `WARNING` before resetting it |
 | 3.0 | [task counts](#task-counts) per minute: `async.task_minute`, `async.task_count_state`, `async.count_tasks()`, `async.minute_counts()`, `async.first_task_since()`; the client part has no changes but moves to 3.0 with the server |
 | 2.0 | `get_tasks()` no longer waits inside the call; the old `get_tasks(TEXT, INT, INTERVAL)` and `get_tasks_internal(TEXT, INT, INTERVAL)` are dropped ([queue mode](#queue-mode-tasks-without-a-query)); `async.control.synchronous_commit` (NULL on upgraded installs, `off` on new ones); `light_maintenance_sleep` defaults to 5 seconds; version stamps and checks |
 | 1.0 | first release |
@@ -498,6 +499,35 @@ SELECT async.configure('{
   "concurrency_pools": [{"concurrency_pool": "reports", "max_workers": 2}]
 }');
 ```
+
+#### Changing a pool's limit while the orchestrator runs
+
+The orchestrator reads each pool's limit when the pool is first used and keeps
+it until it restarts, so a changed configuration doesn't reach a running
+orchestrator by itself. `async.set_pool_limit(pool, max_workers)` changes the
+limit in force now, until the orchestrator restarts: to give a pool more room
+for a while, hold one back, or test. It returns the limit in force.
+
+```sql
+SELECT async.set_pool_limit('LAMBDA', 200);   -- now, until restart
+SELECT async.set_pool_limit('LAMBDA', NULL);  -- back to the configured limit
+```
+
+* **NULL goes back to the configured limit**, which is also how to apply a
+  changed configuration without a restart.
+* **Lowering a limit doesn't stop running tasks.** New ones start once the
+  pool is below it.
+* **The limit is kept while the pool is idle.** Idle pools that aren't
+  targets are normally dropped and recreated at the configured limit; one
+  with a limit set this way is kept.
+* **The pgflow console** shows the limit in force on Targets & pools, marks
+  one that differs from the configuration, and lets operators set it.
+
+A pool's worker count never goes below zero unless slots were released that
+were never taken, a bug in task tracking. Light maintenance logs a `WARNING`
+in `async.server_log` with the count and the tasks actually running in the
+pool (at most every 10 minutes per pool), and resets the pool once no task
+uses it.
 
 ## Four ways to run a task
 

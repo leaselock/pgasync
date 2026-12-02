@@ -778,7 +778,7 @@ $code$;
  * upgrade/<major>.0.sql, loaded through async_upgrade.sql before this file
  * (see "Upgrading" in README.md).
  */
-UPDATE async.client_control SET version = '3.0';
+UPDATE async.client_control SET version = '3.1';
 /* Standard routines and structures for asynchronous processing.   Intended
  * to be standalone module.  More or less a glorified wrapper to dblink(), 
  * but facilitates background query processing to arbitrary targets.
@@ -1646,6 +1646,51 @@ END;
 $$ LANGUAGE PLPGSQL;
 
 
+/* Sets how many workers a concurrency pool may use, now, until the
+ * orchestrator restarts: to give a pool more room for a while, hold one
+ * back, or test.  NULL goes back to the configured limit, which is also how
+ * to apply a changed configuration without a restart.  Lowering the limit
+ * doesn't stop running tasks; new ones start once the pool is below it.
+ * Returns the limit now in force.
+ */
+CREATE OR REPLACE FUNCTION async.set_pool_limit(
+  _concurrency_pool TEXT,
+  _max_workers INT) RETURNS INT AS
+$$
+DECLARE
+  _limit INT;
+BEGIN
+  IF _max_workers < 0
+  THEN
+    RAISE EXCEPTION 'a pool limit can''t be negative (got %)', _max_workers;
+  END IF;
+
+  /* a pool with no task yet has no tracker row: create it */
+  PERFORM async.set_concurrency_pool_tracker(array[_concurrency_pool]);
+
+  UPDATE async.concurrency_pool_tracker p SET
+    max_workers = COALESCE(
+      _max_workers,
+      (
+        SELECT cp.max_workers
+        FROM async.concurrency_pool cp
+        WHERE cp.concurrency_pool = p.concurrency_pool
+      ),
+      (SELECT default_concurrency_pool_workers FROM async.control))
+  WHERE p.concurrency_pool = _concurrency_pool
+  RETURNING max_workers INTO _limit;
+
+  PERFORM async.log(format(
+    'concurrency pool %s: limit set to %s%s',
+    _concurrency_pool,
+    _limit,
+    CASE WHEN _max_workers IS NULL THEN ' (configured)' ELSE ' until restart' END));
+
+  RETURN _limit;
+END;
+$$ LANGUAGE PLPGSQL;
+
+
 /* optimized version to consolidate queries reading and writing */
 CREATE OR REPLACE FUNCTION async.run_tasks(
   timer INOUT JSONB DEFAULT NULL, 
@@ -2275,8 +2320,12 @@ BEGIN
   /* manage concurrency pool thread count. If finished, it will bet set false,
    * reducing the tracker.
    *
-   * Yielded task will reduce tracker if configured to do so.  Deferred
-   * tasks will reduce tracker.
+   * Yielded task will reduce tracker if configured to do so.  Deferred and
+   * paused tasks go back in the queue (consumed is reset): they release
+   * their slot, and take a new one when they run again.  A paused task once
+   * kept its slot and stayed tracked, so each rerun took another, and after
+   * an orchestrator restart (which counts from zero) finishing it released
+   * one that was never counted: the pool went negative.
    */
   UPDATE async.concurrency_pool_tracker p SET 
     workers = workers - newly_finished
@@ -2294,14 +2343,14 @@ BEGIN
           yielded IS NOT NULL
           AND NOT COALESCE(track_yielded, false)
         )
-        OR finish_status = 'DEFERRED'
+        OR consumed IS NULL  /* deferred or paused */
       )
     GROUP BY 1
   ) q
   WHERE p.concurrency_pool = q.concurrency_pool;
 
   _timer := async.timer('fi4', _timer);
-  /* untrack deferred and yielded tasks set not to be tacked.  It's tricky
+  /* untrack deferred, paused and yielded tasks set not to be tacked.  It's tricky
    * to do this without UPDATE RETURNING old/new, in the same statement that 
    * does the main update in a way that allows for updating the concurrency 
    * tracker, so we have to do it here.
@@ -2315,7 +2364,7 @@ BEGIN
         yielded IS NOT NULL
         AND NOT COALESCE(track_yielded, false)
       )
-      OR finish_status = 'DEFERRED'
+      OR consumed IS NULL  /* deferred or paused */
     );
 
 
@@ -2810,6 +2859,84 @@ BEGIN
 
     COMMIT;
 
+    /* idle pools that aren't targets are dropped (and recreated by the next
+     * task), unless their limit was set with async.set_pool_limit().  A
+     * negative count means slots were released that were never taken: a
+     * bug in task tracking, so it's logged, with what's actually running,
+     * before the pool is reset.  As a WARNING: async.log('ERROR') raises,
+     * which would stop the orchestrator.  Before the VACUUMs below are
+     * queued: they are tasks on SELF, and a pool isn't reset while a task
+     * uses it, so SELF never was.
+     */
+    FOR cpt IN SELECT * FROM async.concurrency_pool_tracker pt
+      WHERE 
+        workers < 0
+        OR 
+        (
+          workers = 0
+          AND concurrency_pool NOT IN (SELECT target FROM async.target)
+          AND max_workers = COALESCE(
+            (
+              SELECT cp.max_workers
+              FROM async.concurrency_pool cp
+              WHERE cp.concurrency_pool = pt.concurrency_pool
+            ),
+            g.default_concurrency_pool_workers)
+        )
+    LOOP
+      /* at most every 10 minutes per pool: a busy pool isn't reset until
+       * it's idle, and light maintenance runs every few seconds */
+      IF cpt.workers < 0
+        AND NOT EXISTS (
+          SELECT 1 FROM async.server_log l
+          WHERE
+            l.happened > now() - '10 minutes'::INTERVAL
+            AND l.level = 'WARNING'
+            AND l.message LIKE format('concurrency pool %s: worker count is %%', cpt.concurrency_pool))
+      THEN
+        PERFORM async.log('WARNING', format(
+          'concurrency pool %s: worker count is %s (negative: slots released '
+          'that were never taken); %s tracked tasks are running in it, %s '
+          'yielded.  %s',
+          cpt.concurrency_pool,
+          cpt.workers,
+          (
+            SELECT count(*) FROM async.task_running t
+            WHERE
+              t.concurrency_pool = cpt.concurrency_pool
+              AND t.tracked
+              AND t.consumed IS NOT NULL
+              AND t.yielded IS NULL
+          ),
+          (
+            SELECT count(*) FROM async.task_running t
+            WHERE
+              t.concurrency_pool = cpt.concurrency_pool
+              AND t.tracked
+              AND t.yielded IS NOT NULL
+          ),
+          CASE
+            WHEN EXISTS (
+              SELECT 1 FROM async.task_running t
+              WHERE t.concurrency_pool = cpt.concurrency_pool)
+            THEN 'It is reset once no task uses it.'
+            ELSE 'Resetting the pool.'
+          END));
+      END IF;
+
+      PERFORM * FROM async.task_running t 
+      WHERE t.concurrency_pool = cpt.concurrency_pool
+      LIMIT 1;
+
+      IF FOUND 
+      THEN
+        CONTINUE;
+      END IF;
+
+      DELETE FROM async.concurrency_pool_tracker 
+      WHERE concurrency_pool = cpt.concurrency_pool;
+    END LOOP;
+
     /* be very tight on vacuuming worker and pool tracking tables...they are
      * hit hard and slower scan times can really hurt overall performance.
      */
@@ -2824,28 +2951,6 @@ BEGIN
     PERFORM async.push_task(async.task('VACUUM async.worker', 
       'SELF', 
       priority := -99));
-
-    FOR cpt IN SELECT * FROM async.concurrency_pool_tracker 
-      WHERE 
-        workers < 0
-        OR 
-        (
-          workers = 0
-          AND concurrency_pool NOT IN (SELECT target FROM async.target)
-        )
-    LOOP
-      PERFORM * FROM async.task_running t 
-      WHERE t.concurrency_pool = cpt.concurrency_pool
-      LIMIT 1;
-
-      IF FOUND 
-      THEN
-        CONTINUE;
-      END IF;
-
-      DELETE FROM async.concurrency_pool_tracker 
-      WHERE concurrency_pool = cpt.concurrency_pool;
-    END LOOP;
 
     UPDATE async.control SET last_light_maintenance = now();
 
@@ -3527,7 +3632,7 @@ $code$;
 /* the installed server version: keep this the last statement in the file,
  * and keep it equal to the one at the end of async.sql
  */
-UPDATE async.control SET version = '3.0';
+UPDATE async.control SET version = '3.1';
 
 DO
 $code$
