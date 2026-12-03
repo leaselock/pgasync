@@ -688,10 +688,18 @@ BEGIN
 
   SELECT INTO _request_latch_id v
   FROM dblink(
-    (SELECT self_connection_string FROM async.control), 
+    async.self_connection_string(),
     format(
       'INSERT INTO async.request_latch DEFAULT VALUES '
       'RETURNING request_latch_id')) AS R(V BIGINT);
+
+  /* no latch, nothing to wait for: fail now rather than spin out the
+   * timeout holding this transaction's locks
+   */
+  IF _request_latch_id IS NULL
+  THEN
+    RAISE EXCEPTION 'Unable to create a request latch: no connection to self';
+  END IF;
 
   LOOP
     SELECT ready INTO _ready
@@ -1191,6 +1199,26 @@ $$
 $$ LANGUAGE SQL IMMUTABLE;
 
 
+/* How the orchestrator's database reaches itself over dblink: the
+ * configured self_connection_string or, when that's NULL, the self target's
+ * connection string, which startup creates from the same setting (with the
+ * localhost default below) and which the server's own tasks already run
+ * through.  Never read self_connection_string directly: dblink is strict, so
+ * a NULL connection string doesn't fail, it quietly does nothing.
+ */
+CREATE OR REPLACE FUNCTION async.self_connection_string() RETURNS TEXT AS
+$$
+  SELECT COALESCE(
+    c.self_connection_string,
+    (SELECT t.connection_string FROM async.target t
+     WHERE t.target = c.self_target),
+    format(
+      'host=localhost user=%s dbname=%s',
+      current_user,
+      current_database()))
+  FROM async.control c;
+$$ LANGUAGE SQL STABLE;
+
 CREATE OR REPLACE FUNCTION async.log(
   _level TEXT,
   _message TEXT) RETURNS VOID AS
@@ -1214,7 +1242,7 @@ BEGIN
     RAISE NOTICE '%', _message;
   ELSE
     PERFORM dblink_exec(
-      (SELECT self_connection_string FROM async.control),
+      async.self_connection_string(),
       format(
         'INSERT INTO async.server_log(level, message) VALUES (%s, %s)',
         quote_literal(_level),
@@ -1302,10 +1330,22 @@ $$
 DECLARE
   t RECORD;
 BEGIN
-  PERFORM async.log('DEBUG', 'Testing self_connection_string');
-  PERFORM * FROM dblink(
-    (SELECT self_connection_string FROM async.control),
-    'SELECT 0') AS R(V INT);
+  /* the server must reach itself (deferral, request latches, logging):
+   * without that the orchestrator doesn't start
+   */
+  PERFORM async.log('DEBUG', 'Testing self connection');
+  BEGIN
+    IF NOT EXISTS (
+      SELECT 1 FROM dblink(async.self_connection_string(), 'SELECT 0')
+        AS R(V INT))
+    THEN
+      RAISE EXCEPTION 'no connection string';
+    END IF;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION 'Unable to connect to self (self_connection_string, '
+      'else target %): %',
+      (SELECT self_target FROM async.control), SQLERRM;
+  END;
 
   FOR t IN SELECT * FROM async.target
   LOOP

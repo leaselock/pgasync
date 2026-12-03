@@ -496,10 +496,18 @@ BEGIN
 
   SELECT INTO _request_latch_id v
   FROM dblink(
-    (SELECT self_connection_string FROM async.control), 
+    async.self_connection_string(),
     format(
       'INSERT INTO async.request_latch DEFAULT VALUES '
       'RETURNING request_latch_id')) AS R(V BIGINT);
+
+  /* no latch, nothing to wait for: fail now rather than spin out the
+   * timeout holding this transaction's locks
+   */
+  IF _request_latch_id IS NULL
+  THEN
+    RAISE EXCEPTION 'Unable to create a request latch: no connection to self';
+  END IF;
 
   LOOP
     SELECT ready INTO _ready
