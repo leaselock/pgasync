@@ -25,6 +25,7 @@ processing on top of pgasync, and its web console manages both libraries.
 
 * [Features](#features)
 * [How it works](#how-it-works)
+* [Why do this in the database?](#why-do-this-in-the-database)
 * [Requirements](#requirements)
 * [Installation](#installation)
 * [Running the orchestrator](#running-the-orchestrator)
@@ -36,6 +37,7 @@ processing on top of pgasync, and its web console manages both libraries.
 * [Monitoring](#monitoring)
 * [Web console](#web-console)
 * [Performance](#performance)
+* [Current state and open research](#current-state-and-open-research)
 * [FAQ](#faq)
 
 ## Features
@@ -86,6 +88,68 @@ processing on top of pgasync, and its web console manages both libraries.
   An advisory lock ensures only one runs at a time.
 * **A target** is a database connection string, and each target is also a
   concurrency pool.
+
+## Why do this in the database?
+
+Most orchestrators run their logic in an application language and keep their
+state in a database. async turns that around: the scheduler, the queue and
+the history are tables and procedures inside PostgreSQL, and the work is SQL
+sent to PostgreSQL servers. Some consequences are easy to underestimate:
+
+* **There's nothing else to run.** If you run PostgreSQL, adopting async means
+  installing a schema and keeping one procedure running. There is no worker
+  fleet, broker or scheduler cluster to deploy, secure and upgrade.
+* **The record of intent sits next to the data.** A task pushed from a
+  transaction commits or rolls back with the business data that caused it.
+  App-driven systems approximate this with outbox tables and reconciliation
+  jobs.
+* **The state is the log, and both are queryable.** Every task, its timing and
+  its error is a row. Monitoring questions are SQL, and new ones need a view,
+  not a metrics pipeline.
+* **Throttling is first class.** Targets and pools put a hard limit on what
+  each server is asked to do at once, which matters when the workers are
+  production databases.
+* **The database calls the application, not the other way round.** This is a
+  still unusual school of development (the author is a committed member), but
+  a growing one. The database is close to the business domain, transactional,
+  highly standardized, and present in nearly every technical domain, so it's
+  a natural place for the control plane. Services are reached from SQL
+  (extensions such as `http` and `aws_lambda`, or an
+  [asynchronous-finish target](#2-with-routine-asynchronous-finish-target-start-then-wait-for-a-callback)
+  that calls back), and async records what was asked for and what came of
+  it. Side effects outside the database aren't covered by its transactions,
+  so those calls still need to be idempotent and safe to retry; the task row
+  is the durable record to retry from.
+
+**Who it's for.** Work that is mostly SQL, spread over a fleet of PostgreSQL
+databases: data warehouses on PostgreSQL, sharded or multi-tenant layouts, ETL
+between databases, KPI and reporting batches. In practice such fleets number
+in the dozens or hundreds of databases. Past that, or for work that is mostly
+application code, a purpose-built distributed system is the better fit.
+
+**Synchronous or asynchronous finish: guarantees against scale.** The two
+target styles trade differently, and the choice is made per target:
+
+* **Synchronous:** the connection *is* the task. While the connection is
+  busy, the work is running; when the query returns, the work is done and the
+  result is in hand; when the connection dies, the work is gone. The
+  orchestrator's view matches reality one to one, so failures are simple and
+  deterministic. This is a strength of orchestrating only database targets,
+  and the reason synchronous is the default. The cost is scale: every running
+  task holds a worker connection, so concurrency is bounded by `workers`, with
+  a practical limit in the hundreds. (A backend notices that its client went
+  away only when it next uses the socket; on targets,
+  `client_connection_check_interval`, PostgreSQL 14+, closes most of that
+  gap.)
+* **Asynchronous finish:** the query starts the work and returns, and the task
+  completes when something calls back. No connection is held while the work
+  runs, so the limit becomes how many tasks the orchestrator can start and
+  finish: [1,000 to 10,000+ per second](#performance) on modest hardware.
+  Database tasks typically take seconds to minutes, so that is tens of
+  thousands of tasks in flight at once, a tremendous amount of work. The cost
+  is that the orchestrator holds a belief rather than an observation: work
+  can finish without reporting, report late, or outlive a cancel, and
+  timeouts and callbacks reconcile the difference.
 
 ## Requirements
 
@@ -1161,6 +1225,59 @@ Things to keep in mind:
 [8]: https://www.stork.ai/blog/your-next-message-queue-is-postgres "Your next message queue is Postgres"
 [9]: https://janbjorge.github.io/pgqueuer/comparisons/benchmarks/ "PgQueuer: benchmarks"
 
+## Current state and open research
+
+A frank view of where async stands (4.0, December 2026): what is solved, what
+is mitigated, and what is still open.
+
+* **Bloat is the principal weakness.** The orchestrator updates a few small
+  tables (`task_running`, `worker`, `concurrency_pool_tracker`) many thousands
+  of times a second, and they stay fast only while vacuum keeps up.
+  Interrupt maintenance during high volume execution (a long transaction or
+  held snapshot anywhere in the database, a vacuum that can't get its lock or
+  falls behind) and dead rows pile up: performance goes into the tank within
+  minutes. In one measurement a single held snapshot took a run from 3,100
+  tasks/s to 176 (see [A million tasks](#a-million-tasks-async-32)).
+  * *Mitigated:* light maintenance vacuums the hot tables every 2 seconds
+    while there is work; `vacuum_truncate` is off on them; unfinished tasks
+    live in their own partition; `async.v_server_info` shows the oldest
+    snapshot and who holds it.
+  * *Open:* async can't vacuum past a snapshot it doesn't own, so the hazard
+    is operational as much as technical. Research directions: less churn per
+    task on the hot tables, earlier detection and alerting when the snapshot
+    horizon stalls, and keeping long-running workloads off the orchestration
+    database. Until then, for high volume, run async on a dedicated database
+    (better, a dedicated server), and set `idle_in_transaction_session_timeout`
+    there.
+* **Retention runs inline.** Finished tasks are kept for `task_keep_duration`
+  (30 days by default) and purged by heavy maintenance (daily). The purge is a
+  `DELETE` inside the orchestrator's cycle, so the cycle stops while it runs,
+  and the delete itself leaves dead rows in `task_complete`. It arguably
+  ought to be a task, scheduled and throttled like any other work.
+  Partitioning finished tasks by time, so retention drops a partition instead
+  of deleting rows, is an idea under consideration.
+* **One orchestrator.** An advisory lock keeps a single orchestrator running,
+  and there is no failover. If it stops, pushes still succeed but nothing runs
+  until it's restarted (pg_cron or an external loop does that). Because all
+  of its state is in the database, failover is mostly a question of who holds
+  the lease and how tasks in flight are reconciled. This is an open area of
+  research.
+* **Query plans are mostly mitigated.** The orchestrator's hot queries run on
+  tables whose size swings from empty to hundreds of thousands of rows, and a
+  plan cached at one size can be badly wrong at the other. The checks known to
+  go wrong now plan with real values (`EXECUTE ... USING`), and light
+  maintenance re-analyzes `task_running`. Benchmark surges, thousands of tasks
+  pushed on an idle orchestrator, exercise this hardest (see
+  [Query plans after a burst](#query-plans-after-a-burst)). In production,
+  work tends to arrive and drain more gradually. pgflow's `steps_to_flow`
+  lets flows be gated before their nodes reach any target.
+* **Polling.** The orchestrator polls `dblink_is_busy()` and request latches;
+  an idle cycle costs under a millisecond. For the target scale (fleets of
+  dozens to hundreds of databases) this hasn't been the constraint;
+  the start and finish rate is.
+* **PostgreSQL targets only.** Deliberate; see
+  [Why do this in the database?](#why-do-this-in-the-database)
+
 ## FAQ
 
 **Q: What dependencies does async need to run? Will it run on cloud managed
@@ -1214,7 +1331,10 @@ development: concurrent management of data structures, sophisticated indexing
 strategies and more. The author feels SQL is best suited to the problem domain,
 given that most queue and orchestration platforms log externally anyway. Also,
 the elegance of the state machine and the log being the same data structure is
-very subtle, but powerful once realized.
+very subtle, but powerful once realized. See
+[Why do this in the database?](#why-do-this-in-the-database) for more, and
+[Current state and open research](#current-state-and-open-research) for the
+trade-offs.
 
 **Q: Is async available as an extension?**
 
