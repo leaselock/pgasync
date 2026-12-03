@@ -1977,6 +1977,7 @@ CREATE OR REPLACE PROCEDURE async.queue_count_tasks() AS
 $$
 DECLARE
   s async.task_count_state;
+  _pending BOOL;
 BEGIN
   SELECT * INTO s FROM async.task_count_state;
 
@@ -1992,8 +1993,17 @@ BEGIN
     RETURN;
   END IF;
 
-  IF NOT EXISTS (
-    SELECT 1 FROM async.task WHERE task_id >= s.hi AND priority > -99)
+  /* EXECUTE, so each check is planned with the real watermark and walks the
+   * task_id index: a cached generic plan guesses a third of the table
+   * matches and scans task_complete, all of it when nothing does.
+   */
+  EXECUTE
+    'SELECT EXISTS ('
+    '  SELECT 1 FROM async.task WHERE task_id >= $1 AND priority > -99)'
+  INTO _pending
+  USING s.hi;
+
+  IF NOT _pending
   THEN
     RETURN;
   END IF;
