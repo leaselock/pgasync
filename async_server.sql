@@ -2748,78 +2748,96 @@ BEGIN
 END;
 $$ LANGUAGE PLPGSQL;
 
+/* Takes the orchestrator mutex: a session-level advisory lock on _lock_id
+ * (async.control.advisory_mutex_id), so only one orchestrator runs per
+ * database.  Without _force, gives up at once when another session has it.
+ *
+ * With _force, takes it over:
+ *  1. ask the running orchestrator to stop (enabled = false): it exits at
+ *     the end of its cycle, and an orchestrator started meanwhile (pg_cron,
+ *     a supervisor loop) exits at once instead of taking the free lock.
+ *     The request is repeated on every try, since an orchestrator that
+ *     stops on request sets enabled back to true as it exits
+ *  2. try for the lock every 0.1 seconds, for up to 5 seconds
+ *  3. still held: terminate the holder (this database's lock on _lock_id;
+ *     advisory locks are per database), and try for 5 more seconds
+ *  4. enabled = true again, whether or not the lock was taken, so neither
+ *     this orchestrator nor the next one started exits as disabled
+ */
 CREATE OR REPLACE PROCEDURE async.acquire_mutex(
   _lock_id INT,
   _force BOOL DEFAULT FALSE,
   acquired INOUT BOOL DEFAULT FALSE) AS
 $$
 DECLARE
-  _acquired BOOL;
   _pid INT;
 BEGIN
-  IF NOT pg_try_advisory_lock(_lock_id)
-  THEN
-    IF NOT _force 
-    THEN
-      acquired := false;
-      RETURN;
-    END IF;
+  acquired := pg_try_advisory_lock(_lock_id);
 
-    /* force enabled flag false to kindly ask other process to halt */
+  IF acquired OR NOT _force
+  THEN
+    RETURN;
+  END IF;
+
+  FOR _try IN 1..100
+  LOOP
     UPDATE async.control SET enabled = false;
     COMMIT;
 
-    SELECT INTO _pid pid FROM pg_locks 
-    WHERE 
-      granted 
-      AND locktype = 'advisory'
-      AND (objid, classid) = (0, 0);
-
-    IF _pid IS NULL
+    /* the holder, once the polite request has had 5 seconds: its lock is
+     * this database's advisory lock on the bigint key _lock_id, which
+     * pg_locks splits into classid (high half) and objid (low half)
+     */
+    IF _try = 51
     THEN
-      PERFORM async.log(
-        'ERROR', 
-        'Unable to acquire lock with no controlling pid...try again?');
-    END IF;
+      SELECT INTO _pid pid
+      FROM pg_locks
+      WHERE
+        locktype = 'advisory'
+        AND granted
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+        AND classid = ((_lock_id::BIGINT >> 32) & 4294967295)::OID
+        AND objid = (_lock_id::BIGINT & 4294967295)::OID
+        AND objsubid = 1;
 
-    IF _pid IS DISTINCT FROM (SELECT pid FROM async.control)
-    THEN
-      PERFORM async.log(
-        'WARNING',
-        format(
-          'Lock owning pid %s does not match expected pid %s',
-          _pid,
-          (SELECT pid FROM async.control)));
-    END IF;
-
-    PERFORM async.log(format('Force acquiring over main process %s', _pid));
-    PERFORM pg_terminate_backend(_pid);
-
-    FOR x IN 1..5
-    LOOP
-      acquired := pg_try_advisory_lock(0);
-
-      IF acquired 
+      IF _pid IS NOT NULL
       THEN
-        /* force enabled flag false to kindly ask other process to halt */
-        UPDATE async.control SET enabled = true;
+        IF _pid IS DISTINCT FROM (SELECT pid FROM async.control)
+        THEN
+          PERFORM async.log(
+            'WARNING',
+            format(
+              'Lock owning pid %s does not match expected pid %s',
+              _pid,
+              (SELECT pid FROM async.control)));
+        END IF;
 
-        PERFORM async.log('Lock forcefully acquired');
-        acquired := true;
-        RETURN;
+        PERFORM async.log(format(
+          'Orchestrator %s did not stop; terminating it', _pid));
+        PERFORM pg_terminate_backend(_pid);
       END IF;
-
-      PERFORM async.log(format('Waiting on pid %s to release lock', _pid));
-      PERFORM pg_sleep(1.0);
-    END LOOP;
-
-    IF NOT acquired
-    THEN
-      PERFORM async.log('ERROR', 'Unable to acquire lock...try again later?');
     END IF;
+
+    acquired := pg_try_advisory_lock(_lock_id);
+    EXIT WHEN acquired;
+
+    IF _try = 1
+    THEN
+      PERFORM async.log('Asked the running orchestrator to stop; waiting for its lock');
+    END IF;
+
+    PERFORM pg_sleep(0.1);
+  END LOOP;
+
+  UPDATE async.control SET enabled = true;
+  COMMIT;
+
+  IF NOT acquired
+  THEN
+    PERFORM async.log('ERROR', 'Unable to acquire lock...try again later?');
   END IF;
 
-  acquired := true;
+  PERFORM async.log('Lock forcefully acquired');
 END;
 $$ LANGUAGE PLPGSQL;
 
