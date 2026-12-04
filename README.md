@@ -321,11 +321,11 @@ psql -d clientdb -f scripts/async_client_full.sql
 ### 5. As an extension (self-managed servers)
 
 `dist/extension` contains PGXS packaging, also published on
-[PGXN](https://pgxn.org/dist/pgasync/). It needs filesystem access to the
-server, so it isn't an option on most managed cloud platforms.
+[PGXN](https://pgxn.org/dist/async/) as `async`. It needs filesystem access
+to the server, so it isn't an option on most managed cloud platforms.
 
 ```sh
-pgxn install pgasync          # from PGXN, or from a checkout:
+pgxn install async            # from PGXN, or from a checkout:
 make install                  # both extensions; PG_CONFIG=... if needed
 ```
 

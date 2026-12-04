@@ -1,5 +1,5 @@
 {
-  "name": "pgasync",
+  "name": "async",
   "abstract": "Run PostgreSQL commands in the background through dblink",
   "description": "A query orchestrator written in SQL: tasks are queued, throttled per target and concurrency pool, run over asynchronous dblink connections on the orchestrator's own database or any database it can reach, and recorded with their timing and outcome. Synchronous and callback-finished tasks, priorities, timeouts, deferral and a queue mode.",
   "version": "4.0.0",
