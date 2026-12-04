@@ -1291,6 +1291,48 @@ is mitigated, and what is still open.
   of its state is in the database, failover is mostly a question of who holds
   the lease and how tasks in flight are reconciled. This is an open area of
   research.
+* **Tasks in flight when the orchestrator fails are presumed failed.** High
+  availability for the database itself is a solved problem (replication,
+  managed failover) and async doesn't reinvent it. What remains is the effect
+  on work: when the orchestrator restarts, after a crash or a failover, every
+  task it had in flight is marked failed and processing continues from there.
+  That's conservative on purpose, because at that point the orchestrator's
+  view and reality can disagree in either direction:
+  * a target backend doesn't notice its dblink client is gone until it next
+    talks to it, so a long statement can still run to the end and commit
+    after its task was marked failed (`client_connection_check_interval`
+    narrows that window but doesn't close it);
+  * with asynchronous replication, a promoted standby can lose the
+    orchestrator's record of a dispatch or a finish while the target kept the
+    work;
+  * an asynchronous task holds no connection, so it can carry on through the
+    restart and report back against a task already failed.
+
+  Doing better is possible but complex, and how much it helps depends heavily
+  on the kind of task, so the likely direction is to give clients the
+  controls rather than solve it in general. The current behaviour meets the
+  needs seen so far; more field experience is needed to judge whether any of
+  this is worth its complexity. Ideas under consideration, none of them
+  built:
+  * *Retry on orchestrator failure,* opt-in per task or target, for idempotent
+    work (refreshes, recomputes, upserts by natural key), which is most
+    database maintenance.
+  * *Confirm the original is dead before retrying.* Tagging each task's
+    connection (`application_name` carrying the task id) would let recovery
+    find stragglers in the target's `pg_stat_activity` and end or wait for
+    them, so a retry never runs alongside the original.
+  * *An idempotency key:* the task id passed to the target, which records it
+    in the same transaction as its work. A retry of work that already
+    committed then answers "already completed", and recovery can ask the
+    target what happened instead of presuming. This leans on targets being
+    PostgreSQL, with transactions next to the work.
+  * *Late completions recorded* rather than dropped, when an asynchronous
+    task that recovery failed reports in.
+
+  Until then, clients should be prepared for a task to fail when its work
+  actually happened: either accept the work a second time (make it
+  idempotent) or detect and reject it. Work with side effects outside the
+  database stays the client's to reconcile in any case.
 * **Query plans are mostly mitigated.** The orchestrator's hot queries run on
   tables whose size swings from empty to hundreds of thousands of rows, and a
   plan cached at one size can be badly wrong at the other. The checks known to
