@@ -6,7 +6,7 @@
 DO
 $version_check$
 DECLARE
-  _major INT := 4;
+  _major INT := 5;
   _installed TEXT;
 BEGIN
   IF to_regclass('async.client_control') IS NULL
@@ -275,8 +275,6 @@ CREATE OR REPLACE FUNCTION async.finish(
   _duration INTERVAL) RETURNS VOID AS
 $$
 DECLARE
-  _processed TIMESTAMPTZ;
-  _internal_priority INT DEFAULT -99;
 BEGIN
   IF (SELECT client_only FROM async.client_control)
   THEN
@@ -301,24 +299,19 @@ BEGIN
       'async.finish',
       _error_message,
       _duration);  
+  /* otherwise leave a finish message for the orchestrator, in this hour's
+   * table (see async.finish_message_0 in async_server.sql).  The hour is
+   * counted from the epoch, so sessions in every time zone agree on it.  Two
+   * static INSERTs rather than one dynamic one, so each keeps its cached
+   * plan and locks only its own table.
+   */
+  ELSIF floor(extract(epoch FROM now()) / 3600)::BIGINT % 2 = 0
+  THEN
+    INSERT INTO async.finish_message_0(task_id, status, error_message, duration)
+    SELECT unnest(_task_ids), _status, _error_message, _duration;
   ELSE
-    PERFORM async.push_tasks(
-      array[(
-        jsonb_build_object(
-          'task_ids', _task_ids,
-          'status', _status,
-          'error_message', _error_message,
-          'duration', _duration
-        ),
-        self_target,
-        _internal_priority,
-        NULL,
-        NULL,
-        NULL,
-        NULL
-      )::async.task_push_t],
-      _source := 'async.finish')
-    FROM async.control; 
+    INSERT INTO async.finish_message_1(task_id, status, error_message, duration)
+    SELECT unnest(_task_ids), _status, _error_message, _duration;
   END IF;
 END;    
 $$ LANGUAGE PLPGSQL SECURITY DEFINER;
@@ -653,4 +646,4 @@ $code$;
  * upgrade/<major>.0.sql, loaded through async_upgrade.sql before this file
  * (see "Upgrading" in README.md).
  */
-UPDATE async.client_control SET version = '4.0';
+UPDATE async.client_control SET version = '5.0';

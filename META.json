@@ -2,7 +2,7 @@
   "name": "async",
   "abstract": "Run PostgreSQL commands in the background through dblink",
   "description": "A query orchestrator written in SQL: tasks are queued, throttled per target and concurrency pool, run over asynchronous dblink connections on the orchestrator's own database or any database it can reach, and recorded with their timing and outcome. Synchronous and callback-finished tasks, priorities, timeouts, deferral and a queue mode.",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "maintainer": ["Merlin Moncure"],
   "license": "bsd",
   "provides": {
@@ -10,13 +10,13 @@
       "abstract": "pgasync server library: the orchestrator, its queue and history",
       "file": "dist/extension/server/async--4.0.sql",
       "docfile": "README.md",
-      "version": "4.0.0"
+      "version": "5.0.0"
     },
     "async_client": {
       "abstract": "pgasync client library: push and finish tasks from other databases",
       "file": "dist/extension/client/async_client--4.0.sql",
       "docfile": "README.md",
-      "version": "4.0.0"
+      "version": "5.0.0"
     }
   },
   "prereqs": {

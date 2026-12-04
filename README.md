@@ -401,6 +401,7 @@ part) and `async.control.version` (server part).
 
 | Version | Changes |
 |---|---|
+| 5.0 | [finish messages](#finish-messages-async-50): `async.finish()` called from outside the orchestrator records its request in `async.finish_message_0` / `_1`, append-only tables rotated hourly, instead of pushing an internal `async.finish` task; every asynchronous finish used to cost a second task in `task_running` and `task_complete`. Requests still queued as tasks are converted by the upgrade. `async.v_run_internal` is dropped. Maintenance is split into `heavy_maintenance()`, `light_maintenance()` and `finish_message_maintenance()`. Needs pgflow 3.1 or later |
 | 4.0 | `vacuum_truncate` off on `task_running`, `worker` and `concurrency_pool_tracker` (vacuum's truncation of these hot tables took exclusive locks that stalled processing for seconds); `light_maintenance_sleep` defaults to 2 seconds (existing installs keep their configured value); `v_server_info` reports the oldest snapshot in the database (`oldest_snapshot_*`), and counts pending tasks from an index, up to 100,001, instead of reading all of `task_running` |
 | 3.2 | the orchestrator's hottest path: `run_tasks()` and `finish_internal()` collect each cycle's tasks in a `jsonb[]` instead of appending to a jsonb array, which copied everything appended so far on every append (quadratic in the tasks per cycle); measured at 100 workers, about 30% more plain tasks per second.  `finish_internal()` updates each task and manages the pool count in one statement instead of two: a task that releases its slot without finishing (yielding untracked, deferred, paused) is written once, not twice |
 | 3.1 | `async.set_pool_limit()` ([changing a pool's limit while the orchestrator runs](#changing-a-pools-limit-while-the-orchestrator-runs)); paused tasks (`async.finish(…, 'PAUSED')`) release their pool slot, as deferred ones do, instead of keeping it, which could leave a pool's count high, or negative after a restart; light maintenance logs a negative pool count as a `WARNING` before resetting it |
@@ -1254,9 +1255,39 @@ Things to keep in mind:
 [8]: https://www.stork.ai/blog/your-next-message-queue-is-postgres "Your next message queue is Postgres"
 [9]: https://janbjorge.github.io/pgqueuer/comparisons/benchmarks/ "PgQueuer: benchmarks"
 
+### Finish messages (async 5.0)
+
+When `async.finish()` (or `async.defer()`, `async.cancel()`) is called from
+anywhere but the orchestrator, typically the callback of an
+asynchronous-finish task, the request has to reach the orchestrator. Before
+5.0 it was pushed as an internal task, which doubled the task rows of every
+asynchronous finish: in one production install 19.7 million of 40 million
+finished tasks were finish requests. Since 5.0 it's a row in one of two
+append-only tables, `async.finish_message_0` and `_1`:
+
+* **Nothing is updated or deleted.** The orchestrator applies each message
+  exactly once by remembering the transaction snapshot it last read with:
+  each cycle applies the messages whose transaction committed since. (A
+  sequence id can't do this: ids are handed out at insert, but transactions
+  commit in another order.) The tables never hold a dead row and aren't
+  vacuumed.
+* **Rotation reclaims the space.** `async.finish()` writes to the table for
+  the current hour (hours since the epoch, so every time zone agrees), and in
+  the second half of the hour the orchestrator truncates the other one, with
+  `NOWAIT` so it never waits on a lock: a writer still open from the previous
+  hour, a backup or any other reader just makes it try again a second later.
+  Under the lock it applies the table's remaining messages before emptying it.
+  The timing is fixed, not configuration (`async.finish_message_maintenance()`).
+* **Logged, not unlogged**, so a committed finish survives a crash and
+  reaches a standby.
+
+Measured with `demo.stress_async_finish` (30,000 tasks finished by 4 outside
+sessions, one `async.finish()` and commit each): about 3,840 tasks/s, against
+about 3,290 before (noisy runs, on the laptop of the measurements above).
+
 ## Current state and open research
 
-A frank view of where async stands (4.0, December 2026): what is solved, what
+A frank view of where async stands (5.0, December 2026): what is solved, what
 is mitigated, and what is still open.
 
 * **Bloat is the principal weakness.** The orchestrator updates a few small
@@ -1270,7 +1301,11 @@ is mitigated, and what is still open.
   * *Mitigated:* light maintenance vacuums the hot tables every 2 seconds
     while there is work; `vacuum_truncate` is off on them; unfinished tasks
     live in their own partition; `async.v_server_info` shows the oldest
-    snapshot and who holds it.
+    snapshot and who holds it. Since 5.0, asynchronous finishes no longer
+    pass through the task tables at all (in one production install they
+    were half of all task rows): they're
+    [finish messages](#finish-messages-async-50), which never leave a dead
+    row.
   * *Open:* async can't vacuum past a snapshot it doesn't own, so the hazard
     is operational as much as technical. Research directions: less churn per
     task on the hot tables, earlier detection and alerting when the snapshot
@@ -1307,6 +1342,12 @@ is mitigated, and what is still open.
     work;
   * an asynchronous task holds no connection, so it can carry on through the
     restart and report back against a task already failed.
+
+  Finish messages add one small effect of their own: the orchestrator saves
+  how far it has read every few seconds, so after a restart the messages of
+  those last seconds are applied again. For finished tasks that does
+  nothing; a deferral or pause of a task back in the queue is applied twice,
+  which delays it.
 
   Doing better is possible but complex, and how much it helps depends heavily
   on the kind of task, so the likely direction is to give clients the

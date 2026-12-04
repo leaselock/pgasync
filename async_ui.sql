@@ -287,7 +287,6 @@ CREATE OR REPLACE VIEW async.v_server_info AS
         FROM async.task_running t
         WHERE
           async.task_execution_state(t) = 'READY'
-          AND COALESCE(t.source, '') != 'async.finish'
           AND t.concurrency_pool IS NOT NULL
         LIMIT 100001
       ) x

@@ -190,6 +190,130 @@ BEGIN
   END IF;
 END;
 $upgrade$;
+
+/* ---- upgrade/5.0.sql ---- */
+/* async 5.0
+ *   - finish messages: async.finish() called from outside the orchestrator
+ *     records its request in async.finish_message_0 / _1 instead of pushing
+ *     an internal 'async.finish' task (see the tables in async_server.sql);
+ *     async.finish_cursor saves where the orchestrator had read up to
+ *   - finish requests still queued as 'async.finish' tasks are converted
+ *     into finish messages and marked processed
+ *   - async.v_run_internal, which read them, is dropped
+ *   - two partial indexes on async.task_running lose their 'async.finish'
+ *     exclusions (no finish requests are queued as tasks any more)
+ *   - the client part has no schema changes; it moves to 5.0 with the
+ *     server (they share one version)
+ *
+ * Skips itself on a fresh install (the scripts create the latest schema) and
+ * on installs already at 5.0 or later.  Plain DDL/DML only: this runs before
+ * async.sql, so library functions may be old versions.  Run it with the
+ * orchestrator stopped.
+ */
+DO
+$upgrade$
+BEGIN
+  IF to_regclass('async.client_control') IS NULL
+  THEN
+    RETURN;  /* fresh install */
+  END IF;
+
+  IF COALESCE((SELECT split_part(version, '.', 1)::INT FROM async.client_control), 1) < 5
+  THEN
+    RAISE NOTICE 'async: upgrading client to 5.0';
+    UPDATE async.client_control SET version = '5.0';
+  END IF;
+
+  /* server installs only.  Two IFs: plpgsql prepares a whole expression, so
+   * "AND (SELECT ... FROM async.control)" fails on a client install
+   */
+  IF to_regclass('async.control') IS NULL
+  THEN
+    RETURN;
+  END IF;
+
+  IF COALESCE((SELECT split_part(version, '.', 1)::INT FROM async.control), 1) < 5
+  THEN
+    RAISE NOTICE 'async: upgrading server to 5.0';
+
+    /* as in async_server.sql */
+    CREATE TABLE async.finish_message_0
+    (
+      xid XID8 NOT NULL DEFAULT pg_current_xact_id(),  /* top-level transaction */
+      task_id BIGINT NOT NULL,
+      status async.finish_status_t NOT NULL,
+      error_message TEXT,
+      duration INTERVAL
+    ) WITH (autovacuum_enabled = false);
+
+    CREATE INDEX finish_message_0_xid_idx
+      ON async.finish_message_0(xid);
+
+    CREATE TABLE async.finish_message_1
+    (
+      LIKE async.finish_message_0 INCLUDING DEFAULTS
+    ) WITH (autovacuum_enabled = false);
+
+    CREATE INDEX finish_message_1_xid_idx
+      ON async.finish_message_1(xid);
+
+    CREATE TABLE async.finish_cursor
+    (
+      snapshot PG_SNAPSHOT
+    );
+
+    CREATE UNIQUE INDEX finish_cursor_one_row
+      ON async.finish_cursor((1));
+
+    INSERT INTO async.finish_cursor VALUES (NULL);
+
+    /* Finish requests still queued as tasks become messages.  The saved read
+     * position starts out NULL, so the orchestrator applies everything in
+     * the tables when it next starts, these included.
+     */
+    INSERT INTO async.finish_message_0(task_id, status, error_message, duration)
+    SELECT unnest(d.task_ids), d.status, d.error_message, d.duration
+    FROM async.task_running t
+    CROSS JOIN LATERAL jsonb_to_record(t.task_data) AS d(
+      task_ids BIGINT[],
+      status async.finish_status_t,
+      error_message TEXT,
+      duration INTERVAL)
+    WHERE
+      t.source = 'async.finish'
+      AND t.processed IS NULL
+    ORDER BY t.task_id;
+
+    UPDATE async.task SET
+      consumed = COALESCE(consumed, now()),
+      processed = now()
+    WHERE
+      source = 'async.finish'
+      AND processed IS NULL;
+
+    DROP VIEW IF EXISTS async.v_run_internal;
+
+    /* the partial indexes without their 'async.finish' exclusions, under
+     * the names a fresh install gives them
+     */
+    DROP INDEX async.task_running_concurrency_pool_priority_entered_idx;
+
+    CREATE INDEX task_running_concurrency_pool_priority_entered_idx
+      ON async.task_running(concurrency_pool, priority, entered)
+      WHERE async.task_execution_state(task_running) = 'READY';
+
+    DROP INDEX async.task_running_source_idx;
+
+    CREATE INDEX task_running_source_idx
+      ON async.task_running(source)
+      WHERE
+        async.task_execution_state(task_running) = 'READY'
+        AND source = 'async.internal_query';
+
+    UPDATE async.control SET version = '5.0';
+  END IF;
+END;
+$upgrade$;
 /* Refuses to load over an existing install that still needs its upgrade
  * file: async_upgrade.sql must be loaded before async.sql (see "Upgrading" in
  * README.md).  _major is this file's major version; keep it equal to the
@@ -198,7 +322,7 @@ $upgrade$;
 DO
 $version_check$
 DECLARE
-  _major INT := 4;
+  _major INT := 5;
   _installed TEXT;
 BEGIN
   IF to_regclass('async.client_control') IS NULL
@@ -467,8 +591,6 @@ CREATE OR REPLACE FUNCTION async.finish(
   _duration INTERVAL) RETURNS VOID AS
 $$
 DECLARE
-  _processed TIMESTAMPTZ;
-  _internal_priority INT DEFAULT -99;
 BEGIN
   IF (SELECT client_only FROM async.client_control)
   THEN
@@ -493,24 +615,19 @@ BEGIN
       'async.finish',
       _error_message,
       _duration);  
+  /* otherwise leave a finish message for the orchestrator, in this hour's
+   * table (see async.finish_message_0 in async_server.sql).  The hour is
+   * counted from the epoch, so sessions in every time zone agree on it.  Two
+   * static INSERTs rather than one dynamic one, so each keeps its cached
+   * plan and locks only its own table.
+   */
+  ELSIF floor(extract(epoch FROM now()) / 3600)::BIGINT % 2 = 0
+  THEN
+    INSERT INTO async.finish_message_0(task_id, status, error_message, duration)
+    SELECT unnest(_task_ids), _status, _error_message, _duration;
   ELSE
-    PERFORM async.push_tasks(
-      array[(
-        jsonb_build_object(
-          'task_ids', _task_ids,
-          'status', _status,
-          'error_message', _error_message,
-          'duration', _duration
-        ),
-        self_target,
-        _internal_priority,
-        NULL,
-        NULL,
-        NULL,
-        NULL
-      )::async.task_push_t],
-      _source := 'async.finish')
-    FROM async.control; 
+    INSERT INTO async.finish_message_1(task_id, status, error_message, duration)
+    SELECT unnest(_task_ids), _status, _error_message, _duration;
   END IF;
 END;    
 $$ LANGUAGE PLPGSQL SECURITY DEFINER;
@@ -845,7 +962,7 @@ $code$;
  * upgrade/<major>.0.sql, loaded through async_upgrade.sql before this file
  * (see "Upgrading" in README.md).
  */
-UPDATE async.client_control SET version = '4.0';
+UPDATE async.client_control SET version = '5.0';
 /* Standard routines and structures for asynchronous processing.   Intended
  * to be standalone module.  More or less a glorified wrapper to dblink(), 
  * but facilitates background query processing to arbitrary targets.
@@ -875,7 +992,7 @@ $pg_version$;
 DO
 $version_check$
 DECLARE
-  _major INT := 4;
+  _major INT := 5;
   _installed TEXT;
 BEGIN
   IF to_regclass('async.control') IS NULL
@@ -1054,8 +1171,7 @@ CREATE UNIQUE INDEX ON async.task_complete(task_id);
 /* supports fetching eligible tasks */
 CREATE INDEX ON async.task_running(concurrency_pool, priority, entered) 
 WHERE 
-  async.task_execution_state(task_running) = 'READY'
-  AND COALESCE(source, '') != 'async.finish';
+  async.task_execution_state(task_running) = 'READY';
 
 /* supports fetching queued non-query tasks */
 CREATE INDEX ON async.task_running(concurrency_pool, priority, entered) 
@@ -1075,7 +1191,7 @@ CREATE INDEX ON async.task_running(times_up)
 CREATE INDEX ON async.task_running(source)
   WHERE 
     async.task_execution_state(task_running) = 'READY'
-    AND source IN ('async.finish', 'async.internal_query');
+    AND source = 'async.internal_query';
     
 CREATE UNLOGGED TABLE async.worker
 (
@@ -1155,6 +1271,64 @@ CREATE TYPE async.routine_type_t AS ENUM
   'STARTUP',
   'LOOP'
 );
+
+/* Finish messages: async.finish() called from outside the orchestrator
+ * (callbacks for asynchronous-finish tasks, cancels, defers) records its
+ * request here for the orchestrator to apply.  Before 5.0 these were
+ * internal 'async.finish' tasks in async.task, which made every asynchronous
+ * finish cost a second task: a push into task_running, a move to
+ * task_complete and, a month later, a retention delete, all on the tables
+ * that bloat.
+ *
+ * The tables are append-only.  Nothing is updated or deleted, so they never
+ * hold a dead row and need no vacuum; the orchestrator remembers how far it
+ * has read by transaction snapshot (see async.run_finish_messages()).  Space
+ * is reclaimed by rotation: async.finish() writes to finish_message_<hour % 2>
+ * (hours since the epoch), and the other table is truncated in the second
+ * half of the hour, when nothing should still be writing to it (see
+ * async.finish_message_maintenance()).
+ * Two plain tables rather than partitions of one: truncating a partition
+ * takes a strong lock on the parent, which every writer holds.
+ *
+ * Logged, not unlogged: an unlogged table loses committed finishes in a
+ * crash and doesn't reach a standby, so the tasks would be presumed failed
+ * although their work happened.
+ */
+CREATE TABLE async.finish_message_0
+(
+  xid XID8 NOT NULL DEFAULT pg_current_xact_id(),  /* top-level transaction */
+  task_id BIGINT NOT NULL,
+  status async.finish_status_t NOT NULL,
+  error_message TEXT,
+  duration INTERVAL
+) WITH (autovacuum_enabled = false);
+
+CREATE INDEX finish_message_0_xid_idx
+  ON async.finish_message_0(xid);
+
+CREATE TABLE async.finish_message_1
+(
+  LIKE async.finish_message_0 INCLUDING DEFAULTS
+) WITH (autovacuum_enabled = false);
+
+CREATE INDEX finish_message_1_xid_idx
+  ON async.finish_message_1(xid);
+
+/* Where the orchestrator had read up to, saved every few seconds (see
+ * async.finish_message_maintenance()) so a restart doesn't apply every
+ * message in the tables again.  Only a restart
+ * reads it; while running, the orchestrator keeps its position in the
+ * session (async.finish_cursor), so this isn't written every cycle.
+ */
+CREATE TABLE async.finish_cursor
+(
+  snapshot PG_SNAPSHOT
+);
+
+CREATE UNIQUE INDEX finish_cursor_one_row
+  ON async.finish_cursor((1));
+
+INSERT INTO async.finish_cursor VALUES (NULL);
 
 END;
 $bootstrap$;
@@ -1562,7 +1736,6 @@ BEGIN
     _concurrency_pool = t.concurrency_pool
     AND async.task_execution_state(t) = 'READY'
     AND (eligible_when IS NULL OR eligible_when <= now())
-    AND COALESCE(source, '') != 'async.finish'
   ORDER BY priority, entered
   LIMIT _limit;
 
@@ -1616,7 +1789,6 @@ CREATE OR REPLACE VIEW async.v_candidate_task AS
         pt.concurrency_pool = t.concurrency_pool
         AND async.task_execution_state(t) = 'READY'
         AND (eligible_when IS NULL OR eligible_when <= now())
-        AND COALESCE(source, '') != 'async.finish'
       ORDER BY priority, entered
       LIMIT pt.max_workers - pt.workers
     ) t 
@@ -2587,25 +2759,23 @@ BEGIN
 
   /* A task whose query just completed may have asked to be finished in a
    * specific way from inside that query (e.g. async.defer() / flow.defer()
-   * on itself).  That request is an internal 'async.finish' task inserted in
-   * the task's own transaction, so it only became visible when the query
-   * completed, possibly after run_internal() looked earlier in this cycle.
-   * Reaping such a task now would finish it as FINISHED and the request
-   * (e.g. DEFERRED) would then be lost.  Leave it for run_internal(), which
-   * runs first in the next cycle.  This is a separate statement so its
-   * snapshot is taken after dblink_is_busy() saw the query complete, i.e.
-   * after the task's commit.
+   * on itself).  That request is a finish message written in the task's own
+   * transaction, so it only became visible when the query completed,
+   * possibly after run_internal() looked earlier in this cycle.  Reaping such
+   * a task as it is would finish it as FINISHED and lose the request (e.g.
+   * DEFERRED).  So apply the finish messages now: run_finish_messages()
+   * takes its snapshot after dblink_is_busy() saw the queries complete, i.e.
+   * after their commits.  Applying a request releases the task's worker, so
+   * only the tasks still on a worker are reaped.
    */
-  SELECT INTO _task_ids array_agg(id)
-  FROM unnest(_task_ids) id
-  WHERE NOT EXISTS (
-    SELECT 1 
-    FROM async.task_running req  /* not "r": that is a RECORD variable here */
-    WHERE 
-      req.source = 'async.finish'
-      AND async.task_execution_state(req) = 'READY'
-      AND req.concurrency_pool = (SELECT self_target FROM async.control)
-      AND req.task_data->'task_ids' @> to_jsonb(id));
+  IF array_upper(_task_ids, 1) >= 1
+  THEN
+    SELECT INTO timer * FROM async.run_finish_messages(timer);
+
+    SELECT INTO _task_ids array_agg(id)
+    FROM unnest(_task_ids) id
+    WHERE EXISTS (SELECT 1 FROM async.worker w WHERE w.task_id = id);
+  END IF;
 
   timer := async.timer('rp', timer);
 
@@ -2985,157 +3155,370 @@ $$ LANGUAGE plpgsql STABLE
 SET max_parallel_workers_per_gather = 0;
 
 
+/* Heavy maintenance: retention, once per heavy_maintenance_sleep (daily). */
+CREATE OR REPLACE PROCEDURE async.heavy_maintenance(
+  g async.control) AS
+$$
+DECLARE
+  _start TIMESTAMPTZ;
+BEGIN
+  _start := clock_timestamp();
+
+  PERFORM async.log('Performing heavy maintenance');
+  COMMIT;
+
+  UPDATE async.control SET last_heavy_maintenance = clock_timestamp();
+
+  DELETE FROM async.task WHERE processed <= clock_timestamp() 
+    - g.task_keep_duration;
+
+  DELETE FROM async.task_minute WHERE minute < now() - '7 days'::INTERVAL;
+
+  PERFORM async.log(format(
+    'Performed heavy maintenance in %s seconds',
+    round(extract('epoch' from clock_timestamp() - _start), 2)));
+END;
+$$ LANGUAGE PLPGSQL;
+
+
+/* Light maintenance: idle pool cleanup, vacuuming the hot tables, request
+ * latch cleanup.  Every light_maintenance_sleep while there is work.
+ */
+CREATE OR REPLACE PROCEDURE async.light_maintenance(
+  g async.control) AS
+$$
+DECLARE
+  _start TIMESTAMPTZ;
+  cpt RECORD;
+BEGIN
+  _start := clock_timestamp();
+
+  PERFORM async.log('DEBUG', 'Performing light maintenance');
+
+  COMMIT;
+
+  /* idle pools that aren't targets are dropped (and recreated by the next
+   * task), unless their limit was set with async.set_pool_limit().  A
+   * negative count means slots were released that were never taken: a
+   * bug in task tracking, so it's logged, with what's actually running,
+   * before the pool is reset.  As a WARNING: async.log('ERROR') raises,
+   * which would stop the orchestrator.  Before the VACUUMs below are
+   * queued: they are tasks on SELF, and a pool isn't reset while a task
+   * uses it, so SELF never was.
+   */
+  FOR cpt IN SELECT * FROM async.concurrency_pool_tracker pt
+    WHERE 
+      workers < 0
+      OR 
+      (
+        workers = 0
+        AND concurrency_pool NOT IN (SELECT target FROM async.target)
+        AND max_workers = COALESCE(
+          (
+            SELECT cp.max_workers
+            FROM async.concurrency_pool cp
+            WHERE cp.concurrency_pool = pt.concurrency_pool
+          ),
+          g.default_concurrency_pool_workers)
+      )
+  LOOP
+    /* at most every 10 minutes per pool: a busy pool isn't reset until
+     * it's idle, and light maintenance runs every few seconds */
+    IF cpt.workers < 0
+      AND NOT EXISTS (
+        SELECT 1 FROM async.server_log l
+        WHERE
+          l.happened > now() - '10 minutes'::INTERVAL
+          AND l.level = 'WARNING'
+          AND l.message LIKE format('concurrency pool %s: worker count is %%', cpt.concurrency_pool))
+    THEN
+      PERFORM async.log('WARNING', format(
+        'concurrency pool %s: worker count is %s (negative: slots released '
+        'that were never taken); %s tracked tasks are running in it, %s '
+        'yielded.  %s',
+        cpt.concurrency_pool,
+        cpt.workers,
+        (
+          SELECT count(*) FROM async.task_running t
+          WHERE
+            t.concurrency_pool = cpt.concurrency_pool
+            AND t.tracked
+            AND t.consumed IS NOT NULL
+            AND t.yielded IS NULL
+        ),
+        (
+          SELECT count(*) FROM async.task_running t
+          WHERE
+            t.concurrency_pool = cpt.concurrency_pool
+            AND t.tracked
+            AND t.yielded IS NOT NULL
+        ),
+        CASE
+          WHEN EXISTS (
+            SELECT 1 FROM async.task_running t
+            WHERE t.concurrency_pool = cpt.concurrency_pool)
+          THEN 'It is reset once no task uses it.'
+          ELSE 'Resetting the pool.'
+        END));
+    END IF;
+
+    PERFORM * FROM async.task_running t 
+    WHERE t.concurrency_pool = cpt.concurrency_pool
+    LIMIT 1;
+
+    IF FOUND 
+    THEN
+      CONTINUE;
+    END IF;
+
+    DELETE FROM async.concurrency_pool_tracker 
+    WHERE concurrency_pool = cpt.concurrency_pool;
+  END LOOP;
+
+  /* be very tight on vacuuming worker and pool tracking tables...they are
+   * hit hard and slower scan times can really hurt overall performance.
+   */
+  PERFORM async.push_task(async.task('VACUUM ANALYZE async.task_running', 
+    'SELF', 
+    priority := -99));
+
+  PERFORM async.push_task(async.task('VACUUM async.concurrency_pool_tracker', 
+    'SELF', 
+    priority := -99));
+
+  PERFORM async.push_task(async.task('VACUUM async.worker', 
+    'SELF', 
+    priority := -99));
+
+  UPDATE async.control SET last_light_maintenance = now();
+
+  /* clean up client latch, but not for very recently set latches so as to
+   * not race in front of the latch waiter
+   */
+  DELETE FROM async.request_latch 
+  WHERE ready IS NOT NULL and now() - ready > '5 minutes'::INTERVAL;
+
+  PERFORM async.log(
+    'DEBUG', 
+    format(
+      'Performed light maintenance in %s seconds',
+      round(extract('epoch' from clock_timestamp() - _start), 2)));
+END;
+$$ LANGUAGE PLPGSQL;
+
+
+/* Finish message upkeep (see async.finish_message_0).  Its timing is fixed,
+ * not configuration: rotation has a contract with async.finish() about
+ * which table is written to when, and it has to happen whether or not
+ * there is work.  Called every cycle; unless something is due, it costs a
+ * few setting reads.  Its state lives in the session (async.finish_*
+ * settings), so nothing is written to keep time.
+ *
+ *  - the read position is saved for a restart at most every 5 seconds
+ *  - once an hour, in its second half, the table async.finish() isn't
+ *    writing to is drained and truncated; when its lock is busy, it's tried
+ *    again at most once a second
+ *
+ * Slots and the half hour are computed from the epoch, as in async.finish(),
+ * so every session agrees regardless of its time zone.
+ */
+CREATE OR REPLACE PROCEDURE async.finish_message_maintenance() AS
+$$
+DECLARE
+  _now TIMESTAMPTZ := clock_timestamp();
+  _epoch NUMERIC := extract(epoch FROM _now);
+  _hour TEXT := floor(_epoch / 3600)::BIGINT::TEXT;
+  _idle_slot INT := 1 - floor(_epoch / 3600)::BIGINT % 2;
+  _cursor TEXT := NULLIF(current_setting('async.finish_cursor', true), '');
+BEGIN
+  /* where finish messages have been read up to, for a restart */
+  IF _cursor IS DISTINCT FROM NULLIF(
+      current_setting('async.finish_cursor_saved', true), '')
+    AND _now > COALESCE(
+      NULLIF(current_setting('async.finish_cursor_saved_at', true), '')::TIMESTAMPTZ,
+      '-infinity') + '5 seconds'::INTERVAL
+  THEN
+    UPDATE async.finish_cursor SET snapshot = _cursor::PG_SNAPSHOT;
+    PERFORM set_config('async.finish_cursor_saved', _cursor, false);
+    PERFORM set_config('async.finish_cursor_saved_at', _now::TEXT, false);
+  END IF;
+
+  /* Rotation.  NOWAIT, so the orchestrator never waits in the lock queue: a
+   * writer still open from last hour, a backup or anything else reading the
+   * table makes this a no-op until the next try.  Under the lock nothing
+   * can add to the table, so applying messages once more drains it before
+   * it's emptied.
+   */
+  IF _epoch % 3600 < 1800
+    OR current_setting('async.finish_rotated', true) IS NOT DISTINCT FROM _hour
+    OR _now < COALESCE(
+      NULLIF(current_setting('async.finish_rotation_tried', true), '')::TIMESTAMPTZ,
+      '-infinity') + '1 second'::INTERVAL
+  THEN
+    RETURN;
+  END IF;
+
+  PERFORM set_config('async.finish_rotation_tried', _now::TEXT, false);
+
+  /* nothing to reclaim: done for this hour */
+  IF (_idle_slot = 0 AND NOT EXISTS (SELECT 1 FROM async.finish_message_0))
+    OR (_idle_slot = 1 AND NOT EXISTS (SELECT 1 FROM async.finish_message_1))
+  THEN
+    PERFORM set_config('async.finish_rotated', _hour, false);
+    RETURN;
+  END IF;
+
+  COMMIT;
+
+  BEGIN
+    EXECUTE format(
+      'LOCK TABLE async.finish_message_%s IN ACCESS EXCLUSIVE MODE NOWAIT',
+      _idle_slot);
+
+    PERFORM async.run_finish_messages();
+
+    EXECUTE format('TRUNCATE async.finish_message_%s', _idle_slot);
+
+    PERFORM set_config('async.finish_rotated', _hour, false);
+
+    PERFORM async.log('DEBUG', format(
+      'Truncated async.finish_message_%s', _idle_slot));
+  EXCEPTION
+    WHEN lock_not_available THEN
+      PERFORM async.log('DEBUG', format(
+        'async.finish_message_%s is in use; truncating it later',
+        _idle_slot));
+    WHEN OTHERS THEN
+      PERFORM async.log('WARNING', format(
+        'rotating async.finish_message_%s: %s', _idle_slot, SQLERRM));
+  END;
+
+  COMMIT;
+END;
+$$ LANGUAGE PLPGSQL;
+
+
+/* Runs whichever maintenance is due; each kind has its own guard.  Heavy
+ * maintenance is followed by light, as after any work.
+ */
 CREATE OR REPLACE PROCEDURE async.maintenance(
   _did_work BOOL) AS
 $$
 DECLARE
   g async.control;
-  _bad_pools TEXT[];
-  _start TIMESTAMPTZ;
-
-  cpt RECORD;
-BEGIN 
+BEGIN
   SELECT INTO g * FROM async.control;
 
   IF now() > g.last_heavy_maintenance + g.heavy_maintenance_sleep
     OR g.last_heavy_maintenance IS NULL
   THEN
-    _start := clock_timestamp();
-
-    PERFORM async.log('Performing heavy maintenance');
-    COMMIT;
-
-    UPDATE async.control SET last_heavy_maintenance = clock_timestamp();
-
-    DELETE FROM async.task WHERE processed <= clock_timestamp() 
-      - g.task_keep_duration;
-
-    DELETE FROM async.task_minute WHERE minute < now() - '7 days'::INTERVAL;
-
-    PERFORM async.log(format(
-      'Performed heavy maintenance in %s seconds',
-      round(extract('epoch' from clock_timestamp() - _start), 2)));    
-
+    CALL async.heavy_maintenance(g);
     _did_work := true;
   END IF;
 
-  IF 
+  IF
     (now() > g.last_light_maintenance + g.light_maintenance_sleep AND _did_work)
     OR g.last_light_maintenance IS NULL
   THEN
-    _start := clock_timestamp();
-
-    PERFORM async.log('DEBUG', 'Performing light maintenance');
-
-    COMMIT;
-
-    /* idle pools that aren't targets are dropped (and recreated by the next
-     * task), unless their limit was set with async.set_pool_limit().  A
-     * negative count means slots were released that were never taken: a
-     * bug in task tracking, so it's logged, with what's actually running,
-     * before the pool is reset.  As a WARNING: async.log('ERROR') raises,
-     * which would stop the orchestrator.  Before the VACUUMs below are
-     * queued: they are tasks on SELF, and a pool isn't reset while a task
-     * uses it, so SELF never was.
-     */
-    FOR cpt IN SELECT * FROM async.concurrency_pool_tracker pt
-      WHERE 
-        workers < 0
-        OR 
-        (
-          workers = 0
-          AND concurrency_pool NOT IN (SELECT target FROM async.target)
-          AND max_workers = COALESCE(
-            (
-              SELECT cp.max_workers
-              FROM async.concurrency_pool cp
-              WHERE cp.concurrency_pool = pt.concurrency_pool
-            ),
-            g.default_concurrency_pool_workers)
-        )
-    LOOP
-      /* at most every 10 minutes per pool: a busy pool isn't reset until
-       * it's idle, and light maintenance runs every few seconds */
-      IF cpt.workers < 0
-        AND NOT EXISTS (
-          SELECT 1 FROM async.server_log l
-          WHERE
-            l.happened > now() - '10 minutes'::INTERVAL
-            AND l.level = 'WARNING'
-            AND l.message LIKE format('concurrency pool %s: worker count is %%', cpt.concurrency_pool))
-      THEN
-        PERFORM async.log('WARNING', format(
-          'concurrency pool %s: worker count is %s (negative: slots released '
-          'that were never taken); %s tracked tasks are running in it, %s '
-          'yielded.  %s',
-          cpt.concurrency_pool,
-          cpt.workers,
-          (
-            SELECT count(*) FROM async.task_running t
-            WHERE
-              t.concurrency_pool = cpt.concurrency_pool
-              AND t.tracked
-              AND t.consumed IS NOT NULL
-              AND t.yielded IS NULL
-          ),
-          (
-            SELECT count(*) FROM async.task_running t
-            WHERE
-              t.concurrency_pool = cpt.concurrency_pool
-              AND t.tracked
-              AND t.yielded IS NOT NULL
-          ),
-          CASE
-            WHEN EXISTS (
-              SELECT 1 FROM async.task_running t
-              WHERE t.concurrency_pool = cpt.concurrency_pool)
-            THEN 'It is reset once no task uses it.'
-            ELSE 'Resetting the pool.'
-          END));
-      END IF;
-
-      PERFORM * FROM async.task_running t 
-      WHERE t.concurrency_pool = cpt.concurrency_pool
-      LIMIT 1;
-
-      IF FOUND 
-      THEN
-        CONTINUE;
-      END IF;
-
-      DELETE FROM async.concurrency_pool_tracker 
-      WHERE concurrency_pool = cpt.concurrency_pool;
-    END LOOP;
-
-    /* be very tight on vacuuming worker and pool tracking tables...they are
-     * hit hard and slower scan times can really hurt overall performance.
-     */
-    PERFORM async.push_task(async.task('VACUUM ANALYZE async.task_running', 
-      'SELF', 
-      priority := -99));
-
-    PERFORM async.push_task(async.task('VACUUM async.concurrency_pool_tracker', 
-      'SELF', 
-      priority := -99));
-
-    PERFORM async.push_task(async.task('VACUUM async.worker', 
-      'SELF', 
-      priority := -99));
-
-    UPDATE async.control SET last_light_maintenance = now();
-
-    /* clean up client latch, but not for very recently set latches so as to
-     * not race in front of the latch waiter
-     */
-    DELETE FROM async.request_latch 
-    WHERE ready IS NOT NULL and now() - ready > '5 minutes'::INTERVAL;
-
-    PERFORM async.log(
-      'DEBUG', 
-      format(
-        'Performed light maintenance in %s seconds',
-        round(extract('epoch' from clock_timestamp() - _start), 2)));
+    CALL async.light_maintenance(g);
   END IF;
+
+  CALL async.finish_message_maintenance();
+END;
+$$ LANGUAGE PLPGSQL;
+
+
+/* The finish messages whose transaction is visible in _cur but wasn't in
+ * _prev, grouped by request (see async.run_finish_messages()).  The tables
+ * are never analyzed (no vacuum), so sequential scans are off here: missing
+ * statistics mustn't lead the planner to read an hour of messages.  A
+ * function of its own so the setting doesn't reach finish_internal().
+ */
+CREATE OR REPLACE FUNCTION async.finish_messages_between(
+  _prev PG_SNAPSHOT,
+  _cur PG_SNAPSHOT) RETURNS TABLE(
+    task_ids BIGINT[],
+    status async.finish_status_t,
+    error_message TEXT,
+    duration INTERVAL) AS
+$$
+  SELECT
+    array_agg(task_id ORDER BY xid),
+    status,
+    error_message,
+    duration
+  FROM
+  (
+    SELECT * FROM async.finish_message_0
+    WHERE xid >= pg_snapshot_xmin(_prev)
+    UNION ALL
+    SELECT * FROM async.finish_message_1
+    WHERE xid >= pg_snapshot_xmin(_prev)
+  ) m
+  WHERE
+    NOT pg_visible_in_snapshot(xid, _prev)
+    /* not those committed after _cur was taken but before this query's
+     * snapshot: they're the next call's
+     */
+    AND pg_visible_in_snapshot(xid, _cur)
+  GROUP BY status, error_message, duration
+  ORDER BY min(xid);
+$$ LANGUAGE SQL STABLE
+SET enable_seqscan = off;
+
+
+/* Applies the finish messages that became visible since the last call.
+ *
+ * Position is kept by transaction snapshot, not by a sequence: ids are handed
+ * out at insert but transactions commit in another order, so a high-water
+ * mark on an id would skip a message whose transaction commits late.  Each
+ * call takes a snapshot S and applies exactly the messages whose
+ * transaction is visible in S but wasn't in the previous call's snapshot:
+ * nothing is missed and nothing is applied twice.  The rows to look at start
+ * at the previous snapshot's xmin, so the range read is bounded by the
+ * oldest transaction holding a transaction id, not by the oldest snapshot: a
+ * long read-only query doesn't widen it.
+ *
+ * The position lives in the session (async.finish_cursor), and is saved to
+ * async.finish_cursor every few seconds.  After a restart, messages from
+ * the seconds before it may be applied again.  For tasks already finished
+ * that does nothing (they're no longer in task_running); a DEFERRED or
+ * PAUSED request for a task back in the queue is applied again, which
+ * delays it.  Accepted: it takes a restart, and costs only a delay.
+ *
+ * Messages are applied in commit visibility order, grouped by request as
+ * finish_internal() takes them.
+ */
+CREATE OR REPLACE FUNCTION async.run_finish_messages(
+  timer INOUT JSONB DEFAULT NULL,
+  did_stuff OUT BOOL) RETURNS RECORD AS
+$$
+DECLARE
+  _cur PG_SNAPSHOT := pg_current_snapshot();
+  _prev PG_SNAPSHOT;
+  r RECORD;
+BEGIN
+  did_stuff := false;
+
+  _prev := COALESCE(
+    NULLIF(current_setting('async.finish_cursor', true), '')::PG_SNAPSHOT,
+    (SELECT snapshot FROM async.finish_cursor),
+    '1:1:'::PG_SNAPSHOT);  /* nothing seen: everything is new */
+
+  FOR r IN SELECT * FROM async.finish_messages_between(_prev, _cur)
+  LOOP
+    SELECT INTO timer * FROM async.finish_internal(
+      r.task_ids,
+      r.status,
+      'async.finish',
+      r.error_message,
+      r.duration,
+      timer);
+
+    did_stuff := true;
+  END LOOP;
+
+  PERFORM set_config('async.finish_cursor', _cur::TEXT, false);
 END;
 $$ LANGUAGE PLPGSQL;
 
@@ -3158,44 +3541,6 @@ $$
 $$ LANGUAGE SQL;
   
 
-CREATE OR REPLACE VIEW async.v_run_internal AS
-  SELECT 
-    array_agg(task_id) AS task_ids, 
-    status,
-    error_message,
-    duration,
-    array_agg(deferred_task_id) AS deferred_task_ids
-  FROM 
-  (
-    SELECT 
-      deferred_task_id,
-      status,
-      error_message,
-      duration,
-      unnest(task_ids) AS task_id
-    FROM
-    (
-      SELECT 
-        t.task_id AS deferred_task_id,
-        d.*
-      FROM async.task_running t
-      CROSS JOIN LATERAL
-      (
-        SELECT * 
-        FROM jsonb_to_record(task_data) AS R(
-          task_ids BIGINT[],
-          status async.finish_status_t,
-          error_message TEXT,
-          duration INTERVAL)
-      ) d                 
-      WHERE 
-        async.task_execution_state(t) = 'READY'
-        AND t.concurrency_pool = (SELECT self_target FROM async.control)
-        AND source = 'async.finish'
-    ) q
-  )
-  GROUP BY 2, 3, 4;
-
 CREATE OR REPLACE VIEW async.v_internal_query AS
   SELECT 
     task_id,
@@ -3213,44 +3558,12 @@ CREATE OR REPLACE FUNCTION async.run_internal(
 $$
 DECLARE
   r RECORD;
-  _first BOOL DEFAULT true;
 BEGIN
   did_stuff := false;
 
-  /* optimized path for bulk task finish */
-  FOR r IN SELECT * FROM async.v_run_internal
-  LOOP
-    IF _first
-    THEN
-      timer := async.timer('in1', timer);
-      _first := false;
-    END IF;
+  SELECT INTO timer, did_stuff * FROM async.run_finish_messages(timer);
 
-    UPDATE async.task SET 
-      consumed = now(),
-      processed = now()
-    WHERE 
-      task_id = any(r.deferred_task_ids)
-      AND processed IS NULL;
-
-    PERFORM async.finish_internal(
-      r.task_ids, 
-      r.status,
-      'async.run_internal',
-      r.error_message,
-      r.duration::INTERVAL);
-
-    did_stuff := true;
-  END LOOP;
-
-  IF _first
-  THEN
-    timer := async.timer('in1', timer);
-  ELSE
-    _first := true;
-  END IF;  
-
-  timer := async.timer('in2', timer);
+  timer := async.timer('in1', timer);
 
   FOR r IN SELECT * FROM async.v_internal_query
   LOOP
@@ -3829,7 +4142,7 @@ $self_connection$;
 /* the installed server version: keep this the last statement in the file,
  * and keep it equal to the one at the end of async.sql
  */
-UPDATE async.control SET version = '4.0';
+UPDATE async.control SET version = '5.0';
 
 DO
 $code$
@@ -4119,7 +4432,6 @@ CREATE OR REPLACE VIEW async.v_server_info AS
         FROM async.task_running t
         WHERE
           async.task_execution_state(t) = 'READY'
-          AND COALESCE(t.source, '') != 'async.finish'
           AND t.concurrency_pool IS NOT NULL
         LIMIT 100001
       ) x
