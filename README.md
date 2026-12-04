@@ -153,8 +153,9 @@ target styles trade differently, and the choice is made per target:
 
 ## Requirements
 
-* **PostgreSQL 14 or later** for the server library (`async_server.sql` uses
-  `CREATE OR REPLACE TRIGGER`). Tested on PostgreSQL 16 and 19.
+* **PostgreSQL 16 or later.** The scripts use its syntax (subqueries in
+  `FROM` without an alias), and the server script refuses older servers.
+  Tested on PostgreSQL 16 and 19.
 * **`dblink`**. `async.sql` runs `CREATE EXTENSION IF NOT EXISTS dblink`
   itself, and the extension packaging requires it.
 * **Connection strings that can reach each target** from the server, and that
@@ -1319,9 +1320,8 @@ Without it, an external process that connects to the database and runs
 
 **Q: What is the minimum version of postgres async can run on?**
 
-A: The server library needs PostgreSQL 14, because it uses
-`CREATE OR REPLACE TRIGGER`; stored procedures arrived in 11. It's tested on 16
-and 19.
+A: PostgreSQL 16, whose syntax the scripts use (subqueries in `FROM`
+without an alias). It's tested on 16 and 19.
 
 **Q: My server ran out of memory?**
 

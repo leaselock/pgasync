@@ -852,6 +852,21 @@ UPDATE async.client_control SET version = '4.0';
  * 
  */
 
+/* PostgreSQL 16 or later: the libraries use its syntax (subqueries in FROM
+ * without an alias, any_value()), so refuse older servers up front rather
+ * than failing partway through
+ */
+DO
+$pg_version$
+BEGIN
+  IF current_setting('server_version_num')::INT < 160000
+  THEN
+    RAISE EXCEPTION 'async needs PostgreSQL 16 or later; this server is %',
+      current_setting('server_version');
+  END IF;
+END;
+$pg_version$;
+
 /* Refuses to load over an existing install that still needs its upgrade
  * file: async_upgrade.sql must be loaded before async_server.sql (see
  * "Upgrading" in README.md).  _major is this file's major version; keep it equal to the
