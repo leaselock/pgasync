@@ -3433,6 +3433,13 @@ $$ LANGUAGE PLPGSQL;
  * are never analyzed (no vacuum), so sequential scans are off here: missing
  * statistics mustn't lead the planner to read an hour of messages.  A
  * function of its own so the setting doesn't reach finish_internal().
+ *
+ * This runs once or twice every cycle, so it must not plan its query on
+ * every call (about half its cost when there's nothing to read, which showed
+ * as orchestrator CPU even while idle): a SQL function with SET clauses isn't
+ * inlined and is planned per call, and PL/pgSQL, left to choose, keeps
+ * choosing custom plans for this query.  So PL/pgSQL with a forced generic
+ * plan, made once per session (with sequential scans off, as above).
  */
 CREATE OR REPLACE FUNCTION async.finish_messages_between(
   _prev PG_SNAPSHOT,
@@ -3442,29 +3449,33 @@ CREATE OR REPLACE FUNCTION async.finish_messages_between(
     error_message TEXT,
     duration INTERVAL) AS
 $$
-  SELECT
-    array_agg(task_id ORDER BY xid),
-    status,
-    error_message,
-    duration
-  FROM
-  (
-    SELECT * FROM async.finish_message_0
-    WHERE xid >= pg_snapshot_xmin(_prev)
-    UNION ALL
-    SELECT * FROM async.finish_message_1
-    WHERE xid >= pg_snapshot_xmin(_prev)
-  ) m
-  WHERE
-    NOT pg_visible_in_snapshot(xid, _prev)
-    /* not those committed after _cur was taken but before this query's
-     * snapshot: they're the next call's
-     */
-    AND pg_visible_in_snapshot(xid, _cur)
-  GROUP BY status, error_message, duration
-  ORDER BY min(xid);
-$$ LANGUAGE SQL STABLE
-SET enable_seqscan = off;
+BEGIN
+  RETURN QUERY
+    SELECT
+      array_agg(m.task_id ORDER BY m.xid),
+      m.status,
+      m.error_message,
+      m.duration
+    FROM
+    (
+      SELECT * FROM async.finish_message_0 f
+      WHERE f.xid >= pg_snapshot_xmin(_prev)
+      UNION ALL
+      SELECT * FROM async.finish_message_1 f
+      WHERE f.xid >= pg_snapshot_xmin(_prev)
+    ) m
+    WHERE
+      NOT pg_visible_in_snapshot(m.xid, _prev)
+      /* not those committed after _cur was taken but before this query's
+       * snapshot: they're the next call's
+       */
+      AND pg_visible_in_snapshot(m.xid, _cur)
+    GROUP BY m.status, m.error_message, m.duration
+    ORDER BY min(m.xid);
+END;
+$$ LANGUAGE PLPGSQL STABLE
+SET enable_seqscan = off
+SET plan_cache_mode = force_generic_plan;
 
 
 /* Applies the finish messages that became visible since the last call.
