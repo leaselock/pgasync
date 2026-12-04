@@ -1,0 +1,47 @@
+{
+  "name": "pgasync",
+  "abstract": "Run PostgreSQL commands in the background through dblink",
+  "description": "A query orchestrator written in SQL: tasks are queued, throttled per target and concurrency pool, run over asynchronous dblink connections on the orchestrator's own database or any database it can reach, and recorded with their timing and outcome. Synchronous and callback-finished tasks, priorities, timeouts, deferral and a queue mode.",
+  "version": "4.0.0",
+  "maintainer": ["Merlin Moncure"],
+  "license": "bsd",
+  "provides": {
+    "async": {
+      "abstract": "pgasync server library: the orchestrator, its queue and history",
+      "file": "dist/extension/server/async--4.0.sql",
+      "docfile": "README.md",
+      "version": "4.0.0"
+    },
+    "async_client": {
+      "abstract": "pgasync client library: push and finish tasks from other databases",
+      "file": "dist/extension/client/async_client--4.0.sql",
+      "docfile": "README.md",
+      "version": "4.0.0"
+    }
+  },
+  "prereqs": {
+    "runtime": {
+      "requires": {
+        "PostgreSQL": "14.0.0",
+        "dblink": 0,
+        "plpgsql": 0
+      },
+      "recommends": {
+        "pg_cron": 0
+      }
+    }
+  },
+  "resources": {
+    "homepage": "https://github.com/merlinm/pgasync",
+    "bugtracker": { "web": "https://github.com/merlinm/pgasync/issues" },
+    "repository": {
+      "url": "https://github.com/merlinm/pgasync.git",
+      "web": "https://github.com/merlinm/pgasync",
+      "type": "git"
+    }
+  },
+  "no_index": { "directory": ["docs", "upgrade", "dist/scripts"] },
+  "release_status": "stable",
+  "tags": ["async", "dblink", "queue", "task queue", "orchestration", "background", "scheduler"],
+  "meta-spec": { "version": "1.0.0", "url": "https://pgxn.org/meta/spec.txt" }
+}

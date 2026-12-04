@@ -402,11 +402,13 @@ BEGIN
     null::tmp_target,
     _configuration->'targets');
 
-  /* forge target for async maintenance */
+  /* forge target for async maintenance (never with a NULL connection
+   * string: dblink would quietly do nothing with it)
+   */
   INSERT INTO tmp_target SELECT
     self_target,
     self_concurrency,
-    self_connection_string,
+    async.self_connection_string(),
     false
   FROM async.control;
 

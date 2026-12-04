@@ -155,10 +155,12 @@ target styles trade differently, and the choice is made per target:
 
 * **PostgreSQL 14 or later** for the server library (`async_server.sql` uses
   `CREATE OR REPLACE TRIGGER`). Tested on PostgreSQL 16 and 19.
-* **`dblink`**. `async.sql` runs `CREATE EXTENSION IF NOT EXISTS dblink` itself.
+* **`dblink`**. `async.sql` runs `CREATE EXTENSION IF NOT EXISTS dblink`
+  itself, and the extension packaging requires it.
 * **Connection strings that can reach each target** from the server, and that
-  let the server reach itself (`self_connection_string`). Non-superuser dblink
-  connections must authenticate with a password.
+  let the server reach itself (see
+  [How the server reaches itself](#how-the-server-reaches-itself)).
+  Non-superuser dblink connections must authenticate with a password.
 * **Optional: `pg_cron`**, to keep the orchestrator running.
 
 ## Installation
@@ -318,32 +320,58 @@ psql -d clientdb -f scripts/async_client_full.sql
 
 ### 5. As an extension (self-managed servers)
 
-`dist/extension` contains PGXS packaging. It needs filesystem access to the
+`dist/extension` contains PGXS packaging, also published on
+[PGXN](https://pgxn.org/dist/pgasync/). It needs filesystem access to the
 server, so it isn't an option on most managed cloud platforms.
 
 ```sh
-cd dist && ./build.sh
-(cd extension/server && make install)      # PG_CONFIG=... if needed
-(cd extension/client && make install)
+pgxn install pgasync          # from PGXN, or from a checkout:
+make install                  # both extensions; PG_CONFIG=... if needed
 ```
 
 ```sql
-CREATE EXTENSION dblink;   -- first: the scripts can't create it themselves
-                           -- inside CREATE EXTENSION ("nested CREATE EXTENSION")
-CREATE EXTENSION async;          -- server database
-CREATE EXTENSION async_client;   -- client databases
+CREATE EXTENSION async CASCADE;          -- server database (creates dblink too)
+CREATE EXTENSION async_client CASCADE;   -- client databases
 ```
+
+To give the server its own connection string, `SET
+async.self_connection_string` first (see
+[How the server reaches itself](#how-the-server-reaches-itself)).
 
 Things to know about the extension packaging:
 
-* **dblink must already exist.** Adding `requires = 'dblink'` to the `.control`
-  files would let `CREATE EXTENSION async CASCADE` do it in one step.
+* **`CREATE EXTENSION` needs a superuser** (dblink's does too), and the
+  objects live in the `async` schema, which can't be moved.
 * **Backups miss extension table data.** `pg_dump` doesn't dump the data of
   tables created by an extension unless they're registered with
   `pg_extension_config_dump()`, so the configuration and task history would be
   missing from logical backups.
 * **Upgrades use `ALTER EXTENSION async UPDATE`.** See
   [Upgrading](#upgrading).
+
+#### How the server reaches itself
+
+The orchestrator connects to its own database over dblink (deferral, request
+latches, logging, the `SELF` target), and won't start if it can't. Unless
+told otherwise it uses the server's socket directory and port, as the
+orchestrator's user, to the current database
+(`async.default_self_connection_string()`); roles that can't read the socket
+directory get `localhost` instead. That works for a superuser where local
+connections are trusted or use peer authentication. Anyone else, and any
+server where it doesn't work, gives a connection string at install time:
+
+```sql
+SET async.self_connection_string = 'host=localhost port=5432 dbname=mydb user=async_owner password=...';
+CREATE EXTENSION async CASCADE;   -- or load the scripts in this session
+```
+
+When the setting is present while the scripts load (`CREATE EXTENSION`,
+`ALTER EXTENSION ... UPDATE`, or a plain script load), it replaces the
+configured `self_connection_string`, for the self targets too. Every load
+then checks the connection and, if it fails, warns that the orchestrator
+won't start until it can. Set it with `SET` in the installing session rather
+than `ALTER DATABASE ... SET`, which would keep the password in the catalog.
+Later, `async.configure()` changes it like any other setting.
 
 ### 6. Managed cloud (RDS, Cloud SQL, Azure, …)
 
@@ -519,7 +547,7 @@ Async is configured with JSON via `async.configure()`:
 | `synchronous_commit` | `off` | `synchronous_commit` for the orchestrator's own transactions, set by `async.main()` when it starts (restart the orchestrator after changing it): `on`, `off`, `local`, `remote_write`, `remote_apply`, or NULL to inherit the server, database or role setting. Every orchestrator cycle that changes anything commits, and waiting for the WAL flush on each one limits the cycle rate. With `off`, a crash can lose the last fraction of a second of orchestrator bookkeeping; the crash also drops every worker connection, and startup cleanup (`async.main()`, and `flow.async_startup()` for pgflow) reconciles running tasks either way. Work on targets and client calls such as `push_tasks()` and `finish()` keep their own setting. With synchronous replicas, `local` skips the replica wait but still flushes locally. Installs upgraded from 1.0 get NULL, so they keep the setting they had. |
 | `heavy_maintenance_sleep` | 24 hours | interval for heavy maintenance (purging old tasks, …) |
 | `self_target` | `async.self` | name of the internal target the orchestrator uses for its own work |
-| `self_connection_string` | `host=localhost user=<owner> dbname=<db>` | how the orchestrator connects to its own database |
+| `self_connection_string` | the server's socket and port, as the orchestrator's user, to its database | how the orchestrator connects to its own database ([more](#how-the-server-reaches-itself)) |
 | `self_concurrency` | 4 | workers reserved for internal tasks |
 | `default_concurrency_pool_workers` | 4 | max workers of a pool that's only named by a task |
 | `advisory_mutex_id` | 0 | advisory lock id for the single-orchestrator mutex |

@@ -402,11 +402,13 @@ BEGIN
     null::tmp_target,
     _configuration->'targets');
 
-  /* forge target for async maintenance */
+  /* forge target for async maintenance (never with a NULL connection
+   * string: dblink would quietly do nothing with it)
+   */
   INSERT INTO tmp_target SELECT
     self_target,
     self_concurrency,
-    self_connection_string,
+    async.self_connection_string(),
     false
   FROM async.control;
 
@@ -1199,12 +1201,46 @@ $$
 $$ LANGUAGE SQL IMMUTABLE;
 
 
+/* The connection string the server uses to reach itself when none is
+ * configured: the server's own socket directory (localhost where there is
+ * none) and port, as the current user, to the current database.  Over the
+ * socket, local trust or peer authentication typically lets a superuser in
+ * without a password; anyone else needs a password in a configured
+ * self_connection_string (dblink requires one for non-superusers).
+ */
+CREATE OR REPLACE FUNCTION async.default_self_connection_string()
+  RETURNS TEXT AS
+$$
+  SELECT string_agg(
+    format('%s=''%s''', k, replace(replace(v, '\', '\\'), '''', '\''')),
+    ' ' ORDER BY n)
+  FROM
+  (
+    VALUES
+      /* the socket only for those who may read where it is (and who
+       * could use it without a password): superusers, typically
+       */
+      (1, 'host', COALESCE(
+        CASE
+          WHEN pg_has_role('pg_read_all_settings', 'MEMBER')
+            OR (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+          THEN NULLIF(trim(split_part(
+            current_setting('unix_socket_directories'), ',', 1)), '')
+        END,
+        'localhost')),
+      (2, 'port', current_setting('port')),
+      (3, 'user', current_user::TEXT),
+      (4, 'dbname', current_database()::TEXT)
+  ) p(n, k, v);
+$$ LANGUAGE SQL STABLE;
+
 /* How the orchestrator's database reaches itself over dblink: the
  * configured self_connection_string or, when that's NULL, the self target's
- * connection string, which startup creates from the same setting (with the
- * localhost default below) and which the server's own tasks already run
- * through.  Never read self_connection_string directly: dblink is strict, so
- * a NULL connection string doesn't fail, it quietly does nothing.
+ * connection string, which startup creates from the same setting (with
+ * async.default_self_connection_string() as the default) and which the
+ * server's own tasks already run through.  Never read self_connection_string
+ * directly: dblink is strict, so a NULL connection string doesn't fail, it
+ * quietly does nothing.
  */
 CREATE OR REPLACE FUNCTION async.self_connection_string() RETURNS TEXT AS
 $$
@@ -1212,10 +1248,7 @@ $$
     c.self_connection_string,
     (SELECT t.connection_string FROM async.target t
      WHERE t.target = c.self_target),
-    format(
-      'host=localhost user=%s dbname=%s',
-      current_user,
-      current_database()))
+    async.default_self_connection_string())
   FROM async.control c;
 $$ LANGUAGE SQL STABLE;
 
@@ -3658,12 +3691,7 @@ BEGIN
   INSERT INTO async.target VALUES(
     g.self_target,
     g.self_concurrency,
-    COALESCE(
-      g.self_connection_string,
-      format(
-        'host=localhost user=%s dbname=%s',
-        current_user,
-        current_database())),
+    async.self_connection_string(),
     false,
     NULL,
     false)
@@ -3673,12 +3701,7 @@ BEGIN
   INSERT INTO async.target VALUES(
    'SELF',
     g.self_concurrency,
-    COALESCE(
-      g.self_connection_string,
-      format(
-        'host=localhost user=%s dbname=%s',
-        current_user,
-        current_database())),
+    async.self_connection_string(),
     false,
     NULL,
     false)
@@ -3750,6 +3773,43 @@ $$ LANGUAGE PLPGSQL;
 END;
 $code$;
 
+
+/* How the server reaches itself, given at install time: set
+ * async.self_connection_string in the session before loading the scripts or
+ * running CREATE EXTENSION (or ALTER EXTENSION ... UPDATE), e.g.
+ *
+ *   SET async.self_connection_string = 'host=... user=... password=...';
+ *   CREATE EXTENSION async CASCADE;
+ *
+ * When it's set, it replaces the configured connection string, for the self
+ * targets as well.  Then check the server can reach itself, and warn (the
+ * orchestrator won't start) if it can't.
+ */
+DO
+$self_connection$
+DECLARE
+  _cs TEXT := NULLIF(
+    trim(current_setting('async.self_connection_string', true)), '');
+BEGIN
+  IF _cs IS NOT NULL
+  THEN
+    UPDATE async.control SET self_connection_string = _cs;
+
+    UPDATE async.target SET connection_string = _cs
+    WHERE target IN ((SELECT self_target FROM async.control), 'SELF');
+  END IF;
+
+  BEGIN
+    PERFORM 1 FROM dblink(async.self_connection_string(), 'SELECT 0')
+      AS R(V INT);
+  EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'async can''t connect to itself: %', SQLERRM
+      USING HINT = 'The orchestrator won''t start until it can.  Set '
+        'async.control.self_connection_string (async.configure()), or set '
+        'async.self_connection_string before installing or updating.';
+  END;
+END;
+$self_connection$;
 
 /* the installed server version: keep this the last statement in the file,
  * and keep it equal to the one at the end of async.sql
