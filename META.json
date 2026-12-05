@@ -8,13 +8,13 @@
   "provides": {
     "async": {
       "abstract": "pgasync server library: the orchestrator, its queue and history",
-      "file": "dist/extension/server/async--4.0.sql",
+      "file": "dist/extension/server/async--5.0.sql",
       "docfile": "README.md",
       "version": "5.0.0"
     },
     "async_client": {
       "abstract": "pgasync client library: push and finish tasks from other databases",
-      "file": "dist/extension/client/async_client--4.0.sql",
+      "file": "dist/extension/client/async_client--5.0.sql",
       "docfile": "README.md",
       "version": "5.0.0"
     }
