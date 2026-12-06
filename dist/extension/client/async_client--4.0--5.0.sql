@@ -514,10 +514,10 @@ BEGIN
       WHEN _configuration->'control' ? 'synchronous_commit' THEN t.synchronous_commit
       ELSE c.synchronous_commit
     END
-  FROM 
+  FROM
   (
     SELECT * FROM jsonb_populate_record(
-      null::async.control,
+      NULL::async.control,
       _configuration->'control')
   ) t;
 

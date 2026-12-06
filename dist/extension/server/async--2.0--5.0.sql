@@ -514,10 +514,10 @@ BEGIN
       WHEN _configuration->'control' ? 'synchronous_commit' THEN t.synchronous_commit
       ELSE c.synchronous_commit
     END
-  FROM 
+  FROM
   (
     SELECT * FROM jsonb_populate_record(
-      null::async.control,
+      NULL::async.control,
       _configuration->'control')
   ) t;
 
@@ -1401,7 +1401,7 @@ CREATE OR REPLACE FUNCTION async.default_self_connection_string()
   RETURNS TEXT AS
 $$
   SELECT string_agg(
-    format('%s=''%s''', k, replace(replace(v, '\', '\\'), '''', '\''')),
+    format('%s=''%s''', k, replace(replace(v, E'\\', E'\\\\'), '''', E'\\''')),
     ' ' ORDER BY n)
   FROM
   (
