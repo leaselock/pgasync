@@ -1,5 +1,7 @@
 # pgasync: run PostgreSQL commands in the background through dblink
 
+[![test](https://github.com/merlinm/pgasync/actions/workflows/test.yml/badge.svg)](https://github.com/merlinm/pgasync/actions/workflows/test.yml)
+
 pgasync places queries on a processing queue for deferred, concurrent
 execution. It's useful for pushing work into the background, fanning batch
 processing out over many connections, and orchestrating work across several
@@ -155,7 +157,7 @@ target styles trade differently, and the choice is made per target:
 
 * **PostgreSQL 16 or later.** The scripts use its syntax (subqueries in
   `FROM` without an alias), and the server script refuses older servers.
-  Tested on PostgreSQL 16 and 19.
+  Tested on PostgreSQL 16, 17, 18 and 19 (in CI, on every push).
 * **`dblink`**. `async.sql` runs `CREATE EXTENSION IF NOT EXISTS dblink`
   itself, and the extension packaging requires it.
 * **Connection strings that can reach each target** from the server, and that
@@ -1065,6 +1067,55 @@ So **about 10,000 tasks per second is reachable for trivial tasks** on
 modest hardware, with a single orchestrator, and flow keeps a third to two
 thirds of that depending on the shape of the graph. Real tasks are usually
 limited by the work they do, not by async.
+
+### Rerunning it: `test/bench.sh` (async 5.0, pgflow 3.2)
+
+pgflow's `test/bench.sh` runs these measurements as one script against any
+database with a running orchestrator and the demo code (the console stack's,
+by default; see pgflow's [Testing](https://github.com/merlinm/pgflow#testing)).
+Everything is measured inside the server: rates and latencies from the
+tasks' own timestamps, and the orchestrator's cycle from its own timer (the
+`async.timer()` segments it logs to `async.server_log` every 0.1 s while it
+works). Per-statement instrumentation such as `pg_stat_statements` is left
+off on purpose: the orchestrator's statements take microseconds, and tracking
+them would cost more than they do.
+
+```bash
+TASKS=100000 MARKDOWN=1 test/bench.sh select insert queue finish fanout latency deep
+```
+
+Measured on 2026-12-06, on the same laptop and Docker stack as above
+(PostgreSQL 19.0, async 5.0, pgflow 3.2), one run each:
+
+| Burst of 100,000 | Steady | Peak second | Aggregate | Per task | Orchestrator cycle (median) |
+|---|---|---|---|---|---|
+| `SELECT 0` tasks | 9,344 tasks/s | 10,176 | 7,697 | 107 µs | 3,289 µs (trk 683, fi4 592) |
+| single-row `INSERT` tasks | 8,188 tasks/s | 9,824 | 7,229 | 122 µs | 3,598 µs (trk 801, alr 657) |
+| queue mode, 4 consumers acknowledging | 8,544 tasks/s | 10,368 | 6,574 | 117 µs | 9,722 µs (alr 6,158, fi4 3,310) |
+| asynchronous finish, 4 finisher sessions | 4,405 tasks/s | 5,609 | 4,321 | 227 µs | 2,558 µs (fi4 884, fi2 581) |
+| flow: one node, 100,000 dynamic steps | 4,955 tasks/s | 5,344 | 3,796 | 202 µs | 6,229 µs (fi4 3,239, trk 804) |
+
+* **Per task** is 1 ÷ the steady rate: the orchestrator's time per task, since
+  for trivial tasks the single orchestrator is what limits the rate.
+* **Orchestrator cycle** is one pass of its loop. Each pass dispatches and
+  reaps up to a slot's worth of tasks (32 here), so a cycle of about 3.3 ms
+  is about 100 µs per task. The two biggest segments of the median cycle are
+  named in parentheses: `alr` and `trk` belong to dispatch, `fi2` to `fi4`
+  to finishing, and `rp` to reaping.
+
+| Latency, 200 single `SELECT 0` tasks 50 ms apart | Median | 95th percentile |
+|---|---|---|
+| push to start | 3.2 ms | 5.8 ms |
+| push to finish | 4.1 ms | 7.1 ms |
+
+| Dependency hops, a 60 node chain | Median | 95th percentile |
+|---|---|---|
+| one node's finish to the next one's | 1.6 ms | 3.8 ms |
+
+Each latency task meets an idle orchestrator, so this is the time to wake up
+and dispatch, not time spent waiting in a backlog. The hop time is pgflow's
+cost between dependent nodes (down from about 4 ms in the earlier
+measurement).
 
 ### Things that slowed it down
 
