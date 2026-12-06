@@ -999,6 +999,16 @@ BEGIN
     SELECT unnest(_pools) AS concurrency_pool
   ) q
   LEFT JOIN async.concurrency_pool cp USING(concurrency_pool)
+  /* only pools without a row yet.  For a row that exists, the unique check
+   * of the insert waits for any open transaction updating it, and the
+   * orchestrator updates these rows in every cycle that finishes tasks.  A
+   * task that pushes more tasks would then wait for the orchestrator while
+   * the orchestrator, recording the tasks it has just started, waits for
+   * the task's own row: a deadlock.  Reading the row doesn't wait.
+   */
+  WHERE NOT EXISTS (
+    SELECT 1 FROM async.concurrency_pool_tracker t
+    WHERE t.concurrency_pool = q.concurrency_pool)
   ON CONFLICT DO NOTHING;
 END;
 $$ LANGUAGE PLPGSQL;

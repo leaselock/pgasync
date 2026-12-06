@@ -1081,7 +1081,7 @@ off on purpose: the orchestrator's statements take microseconds, and tracking
 them would cost more than they do.
 
 ```bash
-TASKS=100000 MARKDOWN=1 test/bench.sh select insert queue finish fanout latency deep
+TASKS=100000 MARKDOWN=1 test/bench.sh
 ```
 
 Measured on 2026-12-06, on the same laptop and Docker stack as above
@@ -1094,6 +1094,7 @@ Measured on 2026-12-06, on the same laptop and Docker stack as above
 | queue mode, 4 consumers acknowledging | 8,544 tasks/s | 10,368 | 6,574 | 117 µs | 9,722 µs (alr 6,158, fi4 3,310) |
 | asynchronous finish, 4 finisher sessions | 4,405 tasks/s | 5,609 | 4,321 | 227 µs | 2,558 µs (fi4 884, fi2 581) |
 | flow: one node, 100,000 dynamic steps | 4,955 tasks/s | 5,344 | 3,796 | 202 µs | 6,229 µs (fi4 3,239, trk 804) |
+| flow: 100,000 steps over a 100 node tree | 5,273 tasks/s | 6,596 | 4,819 | 190 µs | 5,220 µs (fi4 2,158, trk 774) |
 
 * **Per task** is 1 ÷ the steady rate: the orchestrator's time per task, since
   for trivial tasks the single orchestrator is what limits the rate.
