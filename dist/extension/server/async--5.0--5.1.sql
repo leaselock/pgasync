@@ -962,7 +962,7 @@ $code$;
  * upgrade/<major>.0.sql, loaded through async_upgrade.sql before this file
  * (see "Upgrading" in README.md).
  */
-UPDATE async.client_control SET version = '5.0';
+UPDATE async.client_control SET version = '5.1';
 /* Standard routines and structures for asynchronous processing.   Intended
  * to be standalone module.  More or less a glorified wrapper to dblink(), 
  * but facilitates background query processing to arbitrary targets.
@@ -4181,7 +4181,7 @@ $self_connection$;
 /* the installed server version: keep this the last statement in the file,
  * and keep it equal to the one at the end of async.sql
  */
-UPDATE async.control SET version = '5.0';
+UPDATE async.control SET version = '5.1';
 
 DO
 $code$
