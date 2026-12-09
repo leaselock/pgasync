@@ -771,6 +771,8 @@ BEGIN
     _concurrency_pool = t.concurrency_pool
     AND async.task_execution_state(t) = 'READY'
     AND (eligible_when IS NULL OR eligible_when <= now())
+    /* only tasks committed before this cycle: see async.v_candidate_task */
+    AND entered < now()
   ORDER BY priority, entered
   LIMIT _limit;
 
@@ -824,6 +826,16 @@ CREATE OR REPLACE VIEW async.v_candidate_task AS
         pt.concurrency_pool = t.concurrency_pool
         AND async.task_execution_state(t) = 'READY'
         AND (eligible_when IS NULL OR eligible_when <= now())
+        /* Only tasks entered before this cycle's transaction began.  A
+         * task pushed in this cycle (a flow node, pushed when its parent
+         * finished) isn't committed until the cycle ends.  Started now, a
+         * task that calls back at once (a flow node pushing its steps
+         * through flow.push_steps) couldn't see its own row, and the push
+         * was refused as if the node weren't running.  entered defaults to
+         * clock_timestamp(), so a row inserted in this transaction has
+         * entered >= now(); such tasks start next cycle, once committed.
+         */
+        AND entered < now()
       ORDER BY priority, entered
       LIMIT pt.max_workers - pt.workers
     ) t 
