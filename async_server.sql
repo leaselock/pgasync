@@ -3228,4 +3228,4 @@ $self_connection$;
 /* the installed server version: keep this the last statement in the file,
  * and keep it equal to the one at the end of async.sql
  */
-UPDATE async.control SET version = '5.1';
+UPDATE async.control SET version = '5.2';
